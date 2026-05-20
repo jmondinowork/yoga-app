@@ -73,7 +73,7 @@ export async function GET(req: NextRequest) {
         updatedAt: true,
         videos: {
           orderBy: { sortOrder: 'asc' },
-          select: { id: true, title: true, duration: true, sortOrder: true },
+          select: { id: true, title: true, description: true, videoUrl: true, duration: true, sortOrder: true },
         },
         _count: {
           select: { purchases: true, videos: true },
