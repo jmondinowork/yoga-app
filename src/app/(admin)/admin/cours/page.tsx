@@ -197,26 +197,25 @@ export default function AdminCoursPage() {
   const [uploadProgress, setUploadProgress] = useState("");
   const [uploadPercent, setUploadPercent] = useState<number | null>(null);
 
-  function uploadWithProgress(
-    fd: FormData,
+  // Upload direct vers R2 via URL présignée — contourne la limite Vercel (4.5 Mo)
+  function uploadDirectToR2(
+    uploadUrl: string,
+    file: File,
     onProgress: (pct: number) => void
-  ): Promise<{ key: string }> {
+  ): Promise<void> {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
-      xhr.open("POST", "/api/admin/upload");
+      xhr.open("PUT", uploadUrl);
+      xhr.setRequestHeader("Content-Type", "video/mp4");
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
       };
       xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          resolve(JSON.parse(xhr.responseText));
-        } else {
-          const err = JSON.parse(xhr.responseText || '{"error":"Erreur serveur"}');
-          reject(new Error(err.error || "Erreur upload"));
-        }
+        if (xhr.status >= 200 && xhr.status < 300) resolve();
+        else reject(new Error(`Erreur upload vidéo (${xhr.status})`));
       };
-      xhr.onerror = () => reject(new Error("Erreur réseau"));
-      xhr.send(fd);
+      xhr.onerror = () => reject(new Error("Erreur réseau lors de l'upload vidéo"));
+      xhr.send(file);
     });
   }
 
@@ -307,23 +306,24 @@ export default function AdminCoursPage() {
         thumbnailKey = key;
       }
 
-      // Upload vidéo si nouveau fichier sélectionné
+      // Upload vidéo si nouveau fichier sélectionné — direct vers R2 (bypass limite Vercel 4.5 Mo)
       if (videoFile) {
-        const isMp4 = videoFile.type === "video/mp4";
         setUploadPercent(0);
-        setUploadProgress("Envoi de la vidéo…");
-        const fd = new FormData();
-        fd.append("file", videoFile);
-        fd.append("type", "course-video");
-        fd.append("slug", form.slug);
-        const { key } = await uploadWithProgress(fd, (pct) => {
-          if (pct < 100) {
-            setUploadPercent(pct);
-            setUploadProgress(`Envoi de la vidéo… ${pct}%`);
-          } else {
-            setUploadPercent(null);
-            setUploadProgress(isMp4 ? "Upload vers le stockage…" : "Conversion en MP4…");
-          }
+        setUploadProgress("Préparation de l'upload…");
+        const presignRes = await fetch("/api/admin/upload/video-presign-cours", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ slug: form.slug }),
+        });
+        if (!presignRes.ok) {
+          const data = await presignRes.json().catch(() => ({}));
+          throw new Error(data.error || "Erreur préparation upload vidéo");
+        }
+        const { key, uploadUrl } = await presignRes.json();
+        setUploadProgress("Envoi de la vidéo… 0%");
+        await uploadDirectToR2(uploadUrl, videoFile, (pct) => {
+          setUploadPercent(pct);
+          setUploadProgress(`Envoi de la vidéo… ${pct}%`);
         });
         videoKey = key;
         setUploadPercent(null);
@@ -989,7 +989,9 @@ export default function AdminCoursPage() {
                 value={form.title}
                 onChange={(e) => {
                   const title = e.target.value;
-                  setForm({ ...form, title, slug: generateSlug(title) });
+                  // Le slug n'est généré qu'à la création — jamais en édition
+                  // pour éviter un mismatch entre le slug en DB et le path en R2.
+                  setForm({ ...form, title, ...(editingId === null && { slug: generateSlug(title) }) });
                 }}
                 placeholder="Nom du cours"
                 required
@@ -1151,7 +1153,7 @@ export default function AdminCoursPage() {
                   )}
                   <input
                     type="file"
-                    accept="video/mp4,video/quicktime,video/webm,video/x-msvideo,video/avi,video/x-matroska,.mp4,.mov,.webm,.avi,.mkv,.m4v"
+                    accept="video/mp4,.mp4"
                     className="hidden"
                     onChange={(e) => {
                       const file = e.target.files?.[0];
@@ -1177,7 +1179,7 @@ export default function AdminCoursPage() {
                     {videoFile ? "Changer" : form.videoUrl ? "Remplacer" : "Ajouter"}
                     <input
                       type="file"
-                      accept="video/mp4,video/quicktime,video/webm,video/x-msvideo,video/avi,video/x-matroska,.mp4,.mov,.webm,.avi,.mkv,.m4v"
+                      accept="video/mp4,.mp4"
                       className="hidden"
                       onChange={(e) => {
                         const file = e.target.files?.[0];

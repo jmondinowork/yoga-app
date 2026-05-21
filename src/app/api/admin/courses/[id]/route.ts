@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { revalidateTag } from 'next/cache';
 import { auth } from '@/lib/auth';
 import { prisma } from '@/lib/prisma';
-import { deleteR2Folder } from '@/lib/r2';
+import { deleteR2Folder, deleteFromR2 } from '@/lib/r2';
 import { z } from 'zod/v4';
 import { sendNewCourseNotification } from '@/lib/email';
 import { generateThumbnailFromVideo } from '@/lib/thumbnail';
@@ -100,6 +100,13 @@ export async function PATCH(
       where: { id },
       data,
     });
+
+    // Supprimer l'ancienne vidéo R2 si elle a été remplacée par une nouvelle
+    if (data.videoUrl && existing.videoUrl && data.videoUrl !== existing.videoUrl) {
+      deleteFromR2(existing.videoUrl).catch((err) =>
+        console.error('[R2_OLD_VIDEO_CLEANUP_ERROR]', err)
+      );
+    }
 
     // Auto-generate thumbnail from video first frame if no thumbnail
     const finalThumbnail = data.thumbnail ?? existing.thumbnail;

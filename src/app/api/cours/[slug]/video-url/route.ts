@@ -18,7 +18,7 @@ export async function POST(_request: Request, { params }: Props) {
 
   const course = await prisma.course.findUnique({
     where: { slug, isPublished: true },
-    select: { id: true, slug: true },
+    select: { id: true, slug: true, videoUrl: true },
   });
 
   if (!course) {
@@ -30,7 +30,9 @@ export async function POST(_request: Request, { params }: Props) {
     return NextResponse.json({ error: "Accès refusé" }, { status: 403 });
   }
 
-  const key = `cours/${course.slug}/video.mp4`;
+  // Utilise le path stocké en DB (préserve l'historique R2 si le slug a changé).
+  // Fallback sur le path dynamique pour les anciens enregistrements sans videoUrl.
+  const key = course.videoUrl ?? `cours/${course.slug}/video.mp4`;
   const url = await getPresignedUrl(key);
 
   return NextResponse.json({ url });

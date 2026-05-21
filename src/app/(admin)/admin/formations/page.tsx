@@ -782,10 +782,12 @@ export default function AdminFormationsPage() {
                   value={form.title}
                   onChange={(e) => {
                     const title = e.target.value;
+                    // Le slug n'est généré qu'à la création — jamais en édition
+                    // pour éviter un mismatch entre le slug en DB et le path en R2.
                     setForm({
                       ...form,
                       title,
-                      slug: generateSlug(title),
+                      ...(editingId === null && { slug: generateSlug(title) }),
                     });
                   }}
                   placeholder="Titre de la formation"

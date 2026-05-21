@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { revalidateTag } from 'next/cache';
 import { auth } from '@/lib/auth';
 import { prisma } from '@/lib/prisma';
-import { deleteR2Folder } from '@/lib/r2';
+import { deleteR2Folder, deleteFromR2 } from '@/lib/r2';
 import { z } from 'zod/v4';
 import { sendNewFormationNotification } from '@/lib/email';
 import { generateThumbnailFromVideo } from '@/lib/thumbnail';
@@ -118,18 +118,40 @@ export async function PATCH(
         const existingIds = existingVideos.map((v) => v.id);
         const incomingIds = videos.filter((v) => v.id).map((v) => v.id!);
 
-        // Supprimer les vidéos qui ne sont plus dans la liste
+        // Supprimer les vidéos qui ne sont plus dans la liste (DB + fichier R2)
         const toDelete = existingIds.filter((eid) => !incomingIds.includes(eid));
         if (toDelete.length > 0) {
+          const videosToDelete = existingVideos.filter((v) => toDelete.includes(v.id));
           await tx.formationVideo.deleteMany({
             where: { id: { in: toDelete } },
           });
+          // Nettoyage R2 après la transaction (fire-and-forget)
+          for (const v of videosToDelete) {
+            if (v.videoUrl) {
+              const key = v.videoUrl.startsWith('formations/')
+                ? v.videoUrl
+                : `formations/${existing.slug}/videos/${v.videoUrl}`;
+              deleteFromR2(key).catch((err) =>
+                console.error('[R2_FORMATION_VIDEO_CLEANUP_ERROR]', err)
+              );
+            }
+          }
         }
 
         // Mettre à jour ou créer les vidéos
         for (const video of videos) {
           if (video.id && existingIds.includes(video.id)) {
             const { id: videoId, ...videoData } = video;
+            // Si la vidéo a été remplacée par un nouveau fichier, supprimer l'ancien en R2
+            const oldVideo = existingVideos.find((v) => v.id === videoId);
+            if (oldVideo?.videoUrl && videoData.videoUrl && oldVideo.videoUrl !== videoData.videoUrl) {
+              const oldKey = oldVideo.videoUrl.startsWith('formations/')
+                ? oldVideo.videoUrl
+                : `formations/${existing.slug}/videos/${oldVideo.videoUrl}`;
+              deleteFromR2(oldKey).catch((err) =>
+                console.error('[R2_FORMATION_VIDEO_REPLACE_ERROR]', err)
+              );
+            }
             await tx.formationVideo.update({
               where: { id: videoId },
               data: videoData,
