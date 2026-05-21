@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { canAccessFormation } from "@/lib/helpers/access";
-import { getPresignedUrl } from "@/lib/r2";
+import { getVideoUrl } from "@/lib/r2";
 
 interface Props {
   params: Promise<{ slug: string }>;
@@ -48,7 +48,7 @@ export async function POST(request: Request, { params }: Props) {
   const key = filename.startsWith("formations/")
     ? filename
     : `formations/${formation.slug}/videos/${filename}`;
-  const url = await getPresignedUrl(key);
+  const url = await getVideoUrl(key, session.user.id);
 
   return NextResponse.json({ url });
 }

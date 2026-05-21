@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { getPresignedUrl } from "@/lib/r2";
+import { getVideoUrl } from "@/lib/r2";
 
 interface Props {
   params: Promise<{ id: string }>;
@@ -25,7 +25,7 @@ export async function GET(_request: Request, { params }: Props) {
   }
 
   const key = `cours/${course.slug}/video.mp4`;
-  const url = await getPresignedUrl(key, 3600);
+  const url = await getVideoUrl(key, session.user.id);
 
   return NextResponse.json({ url });
 }

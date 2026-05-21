@@ -39,6 +39,8 @@ export async function getPresignedUploadUrl(
 
 /**
  * Génère une URL présignée temporaire pour accéder à un fichier sur R2.
+ * Usage serveur uniquement (ex: ffmpeg pour les thumbnails).
+ * Pour servir des vidéos au browser, utiliser getVideoUrl().
  */
 export async function getPresignedUrl(
   key: string,
@@ -49,6 +51,43 @@ export async function getPresignedUrl(
     Key: key,
   });
   return getSignedUrl(r2Client, command, { expiresIn: expiresInSeconds });
+}
+
+/**
+ * Génère une URL sécurisée vers le Cloudflare Worker vidéo (CDN mondial).
+ * Le token HMAC lie l'URL à l'utilisateur et expire après 4h.
+ */
+export async function getVideoUrl(key: string, userId: string): Promise<string> {
+  const secret = process.env.VIDEO_SIGNING_SECRET!;
+  const workerUrl = process.env.VIDEO_WORKER_URL!;
+
+  // Presigned URL valable 4h — le Worker la proxifie depuis le PoP edge le plus proche
+  const presignedUrl = await getPresignedUrl(key, 4 * 3600);
+
+  const payload = JSON.stringify({
+    url: presignedUrl,
+    uid: userId,
+    exp: Date.now() + 4 * 60 * 60 * 1000,
+  });
+  const payloadB64 = Buffer.from(payload).toString("base64");
+
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+
+  const sigBytes = await crypto.subtle.sign(
+    "HMAC",
+    cryptoKey,
+    new TextEncoder().encode(payloadB64)
+  );
+  const sigB64 = Buffer.from(sigBytes).toString("base64");
+
+  const token = `${payloadB64}.${sigB64}`;
+  return `${workerUrl}/stream?token=${encodeURIComponent(token)}`;
 }
 
 /**

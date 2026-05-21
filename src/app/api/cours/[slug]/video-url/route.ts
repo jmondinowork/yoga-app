@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { canAccessCourse } from "@/lib/helpers/access";
-import { getPresignedUrl } from "@/lib/r2";
+import { getVideoUrl } from "@/lib/r2";
 
 interface Props {
   params: Promise<{ slug: string }>;
@@ -33,7 +33,7 @@ export async function POST(_request: Request, { params }: Props) {
   // Utilise le path stocké en DB (préserve l'historique R2 si le slug a changé).
   // Fallback sur le path dynamique pour les anciens enregistrements sans videoUrl.
   const key = course.videoUrl ?? `cours/${course.slug}/video.mp4`;
-  const url = await getPresignedUrl(key);
+  const url = await getVideoUrl(key, session.user.id);
 
   return NextResponse.json({ url });
 }

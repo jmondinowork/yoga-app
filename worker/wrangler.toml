@@ -1,0 +1,11 @@
+name = "yoga-video-worker"
+main = "src/index.ts"
+compatibility_date = "2024-09-23"
+account_id = "6ba212b0d1b306dc6e555c587768805b"
+
+[vars]
+ALLOWED_ORIGIN = "https://studio.prana-motion-yoga.com"
+
+# TOKEN_SECRET doit être configuré via :
+#   cd worker && npx wrangler secret put TOKEN_SECRET
+# (même valeur que VIDEO_SIGNING_SECRET dans les env vars Next.js)

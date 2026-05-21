@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { getPresignedUrl } from "@/lib/r2";
+import { getVideoUrl } from "@/lib/r2";
 
 interface Props {
   params: Promise<{ id: string }>;
@@ -32,6 +32,6 @@ export async function GET(_request: Request, { params }: Props) {
     return NextResponse.json({ error: "Pas de vidéo associée" }, { status: 404 });
   }
 
-  const url = await getPresignedUrl(firstVideoKey, 3600);
+  const url = await getVideoUrl(firstVideoKey, session.user.id);
   return NextResponse.json({ url });
 }
