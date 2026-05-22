@@ -4,6 +4,9 @@ const r2BaseHostname = process.env.R2_ENDPOINT
   ? new URL(process.env.R2_ENDPOINT).hostname
   : undefined;
 const r2Bucket = process.env.R2_BUCKET;
+const r2PublicHostname = process.env.R2_PUBLIC_BASE_URL
+  ? new URL(process.env.R2_PUBLIC_BASE_URL).hostname
+  : undefined;
 
 const nextConfig: NextConfig = {
   images: {
@@ -30,6 +33,10 @@ const nextConfig: NextConfig = {
         : r2BaseHostname
           ? [{ protocol: "https" as const, hostname: `*.${r2BaseHostname}`, pathname: "/**" }]
           : []),
+      // R2 public URL (r2.dev ou custom domain)
+      ...(r2PublicHostname
+        ? [{ protocol: "https" as const, hostname: r2PublicHostname, pathname: "/**" }]
+        : []),
     ],
   },
   // Stripe webhook needs raw body
