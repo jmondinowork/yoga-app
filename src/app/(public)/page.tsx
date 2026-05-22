@@ -182,17 +182,8 @@ export default async function HomePage() {
   const stat3Num = stat3[0];
   const stat3Label = stat3.slice(1).join(" ");
 
-  // Resolve presigned URLs for CMS images
-  const heroImageUrl = c["image_homepage_hero"]
-    ? c["image_homepage_hero"].startsWith("http")
-      ? c["image_homepage_hero"]
-      : await getPresignedUrl(c["image_homepage_hero"], 7200)
-    : null;
-  const aboutImageUrl = c["image_homepage_about"]
-    ? c["image_homepage_about"].startsWith("http")
-      ? c["image_homepage_about"]
-      : await getPresignedUrl(c["image_homepage_about"], 7200)
-    : null;
+  const heroImageUrl = resolveThumbnail(c["image_homepage_hero"]);
+  const aboutImageUrl = resolveThumbnail(c["image_homepage_about"]);
 
   return (
     <>
