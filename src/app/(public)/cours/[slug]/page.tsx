@@ -12,7 +12,7 @@ import VideoPlayer from "@/components/courses/VideoPlayer";
 import { prisma } from "@/lib/prisma";
 import { auth } from "@/lib/auth";
 import { canAccessCourse, getCourseRentalExpiry, hasActiveSubscription, hasPranayamaFormation } from "@/lib/helpers/access";
-import { getPresignedUrl } from "@/lib/r2";
+import { resolveThumbnail } from "@/lib/r2";
 
 export const revalidate = 60;
 
@@ -70,9 +70,7 @@ export default async function CourseDetailPage({ params }: Props) {
       take: 3,
       orderBy: { sortOrder: "asc" },
     }),
-    course.thumbnail && !course.thumbnail.startsWith("http")
-      ? getPresignedUrl(course.thumbnail, 7200).catch(() => null)
-      : Promise.resolve(course.thumbnail),
+    Promise.resolve(resolveThumbnail(course.thumbnail)),
   ]);
 
   const { hasAccess, isSubscriber, rentalExpiry, viaPranayama } = accessResult;
@@ -81,16 +79,10 @@ export default async function CourseDetailPage({ params }: Props) {
     ? Math.max(0, Math.ceil((rentalExpiry.getTime() - Date.now()) / (1000 * 60 * 60)))
     : 0;
 
-  // Presigned URLs for related courses (already parallel)
-  const relatedCoursesWithThumbnails = await Promise.all(
-    relatedCourses.map(async (c) => {
-      if (c.thumbnail && !c.thumbnail.startsWith("http")) {
-        const url = await getPresignedUrl(c.thumbnail, 7200).catch(() => null);
-        return { ...c, thumbnail: url };
-      }
-      return c;
-    })
-  );
+  const relatedCoursesWithThumbnails = relatedCourses.map((c) => ({
+    ...c,
+    thumbnail: resolveThumbnail(c.thumbnail),
+  }));
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12">

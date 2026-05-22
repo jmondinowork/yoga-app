@@ -53,6 +53,14 @@ export async function getPresignedUrl(
   return getSignedUrl(r2Client, command, { expiresIn: expiresInSeconds });
 }
 
+export function resolveThumbnail(key: string | null | undefined): string | null {
+  if (!key) return null;
+  if (key.startsWith("http")) return key;
+  const base = process.env.R2_PUBLIC_BASE_URL;
+  if (!base) return null;
+  return `${base.replace(/\/$/, "")}/${key}`;
+}
+
 /**
  * Génère une URL sécurisée vers le Cloudflare Worker vidéo (CDN mondial).
  * Le token HMAC lie l'URL à l'utilisateur et expire après 4h.

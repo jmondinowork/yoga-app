@@ -60,28 +60,39 @@ async function extractVideoMetadata(videoFile: File): Promise<{ thumbnail: File 
   return new Promise((resolve) => {
     const video = document.createElement("video");
     const url = URL.createObjectURL(videoFile);
+    video.preload = "metadata";
     video.src = url;
-    video.currentTime = 1;
+    let durationMin = 0;
+    let resolved = false;
+
+    const finish = (thumbnail: File | null) => {
+      if (resolved) return;
+      resolved = true;
+      URL.revokeObjectURL(url);
+      resolve({ thumbnail, durationMin });
+    };
+
+    video.addEventListener("loadedmetadata", () => {
+      durationMin = Math.round(video.duration / 60);
+      video.currentTime = 1;
+    });
+
     video.addEventListener("seeked", () => {
-      const durationMin = Math.round(video.duration / 60);
       const canvas = document.createElement("canvas");
       canvas.width = video.videoWidth;
       canvas.height = video.videoHeight;
       canvas.getContext("2d")!.drawImage(video, 0, 0);
       canvas.toBlob(
         (blob) => {
-          URL.revokeObjectURL(url);
-          const thumbnail = blob ? new File([blob], "thumbnail.jpg", { type: "image/jpeg" }) : null;
-          resolve({ thumbnail, durationMin });
+          finish(blob ? new File([blob], "thumbnail.jpg", { type: "image/jpeg" }) : null);
         },
         "image/jpeg",
         0.85
       );
     });
-    video.addEventListener("error", () => {
-      URL.revokeObjectURL(url);
-      resolve({ thumbnail: null, durationMin: 0 });
-    });
+
+    video.addEventListener("error", () => finish(null));
+
     video.load();
   });
 }

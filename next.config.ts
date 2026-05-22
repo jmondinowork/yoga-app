@@ -7,6 +7,7 @@ const r2Bucket = process.env.R2_BUCKET;
 
 const nextConfig: NextConfig = {
   images: {
+    minimumCacheTTL: 86400,
     remotePatterns: [
       {
         protocol: "https",

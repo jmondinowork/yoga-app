@@ -47,7 +47,7 @@ export async function generateMetadata(): Promise<Metadata> {
   };
 }
 
-import { getPresignedUrl } from "@/lib/r2";
+import { resolveThumbnail } from "@/lib/r2";
 
 // Revalidate homepage every 60 seconds (ISR)
 export const revalidate = 60;
@@ -149,16 +149,10 @@ export default async function HomePage() {
     faqItems = defaultFaqItems;
   }
 
-  const featuredCourses = await Promise.all(
-    dbCourses.map(async (course) => ({
-      ...course,
-      thumbnail: course.thumbnail
-        ? course.thumbnail.startsWith("http")
-          ? course.thumbnail
-          : await getPresignedUrl(course.thumbnail, 3600)
-        : null,
-    }))
-  );
+  const featuredCourses = dbCourses.map((course) => ({
+    ...course,
+    thumbnail: resolveThumbnail(course.thumbnail),
+  }));
 
   const themeCounts: Record<string, number> = {};
   for (const group of themeGroups) {
