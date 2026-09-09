@@ -34,6 +34,12 @@ interface LiveEvent {
   _count: { registrations: number };
 }
 
+interface Registration {
+  id: string;
+  occurrenceDate: string;
+  user: { id: string; name: string | null; email: string };
+}
+
 type Recurrence = "NONE" | "DAILY" | "WEEKLY" | "MONTHLY";
 
 const emptyForm = {
@@ -64,6 +70,24 @@ export default function AdminCalendrierPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [toast, setToast] = useState<string | null>(null);
+  const [registrationsEvent, setRegistrationsEvent] = useState<LiveEvent | null>(null);
+  const [registrations, setRegistrations] = useState<Registration[]>([]);
+  const [loadingRegistrations, setLoadingRegistrations] = useState(false);
+
+  async function openRegistrations(event: LiveEvent) {
+    setRegistrationsEvent(event);
+    setRegistrations([]);
+    setLoadingRegistrations(true);
+    try {
+      const res = await fetch(`/api/admin/events/${event.id}`);
+      const data = await res.json();
+      setRegistrations(Array.isArray(data.registrations) ? data.registrations : []);
+    } catch {
+      setRegistrations([]);
+    } finally {
+      setLoadingRegistrations(false);
+    }
+  }
 
   const fetcher = (url: string) => fetch(url).then(r => r.json());
   const { data: eventsData, isLoading: loading, mutate: mutateEvents } = useSWR(
@@ -310,12 +334,17 @@ export default function AdminCalendrierPage() {
                       </div>
                     </td>
                     <td className="px-4 py-3 text-center hidden sm:table-cell">
-                      <div className="flex items-center justify-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => openRegistrations(event)}
+                        title="Voir les inscrits"
+                        className="inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg hover:bg-primary/10 transition-colors"
+                      >
                         <Users className="w-3.5 h-3.5 text-muted" />
-                        <span className="text-text">
+                        <span className="text-text underline decoration-dotted underline-offset-2">
                           {event._count.registrations}/{event.maxParticipants}
                         </span>
-                      </div>
+                      </button>
                     </td>
                     <td className="px-4 py-3 text-center">
                       <button
@@ -541,6 +570,46 @@ export default function AdminCalendrierPage() {
             </Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Registrations Modal */}
+      <Modal
+        isOpen={!!registrationsEvent}
+        onClose={() => setRegistrationsEvent(null)}
+        title={registrationsEvent ? `Inscrits — ${registrationsEvent.title}` : "Inscrits"}
+      >
+        {loadingRegistrations ? (
+          <p className="text-sm text-muted">Chargement...</p>
+        ) : registrations.length === 0 ? (
+          <p className="text-sm text-muted">Aucun inscrit pour le moment.</p>
+        ) : (
+          <div className="space-y-3">
+            <p className="text-sm text-muted">
+              {registrations.length} inscription{registrations.length > 1 ? "s" : ""}
+              {registrationsEvent ? ` / ${registrationsEvent.maxParticipants} places` : ""}
+            </p>
+            <ul className="divide-y divide-border max-h-[60vh] overflow-y-auto">
+              {registrations.map((r) => (
+                <li key={r.id} className="py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-text truncate">
+                      {r.user.name || "Sans nom"}
+                    </p>
+                    <a
+                      href={`mailto:${r.user.email}`}
+                      className="text-xs text-muted hover:text-primary truncate block"
+                    >
+                      {r.user.email}
+                    </a>
+                  </div>
+                  <span className="text-xs text-muted whitespace-nowrap">
+                    {formatDate(r.occurrenceDate)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </Modal>
     </div>
   );
