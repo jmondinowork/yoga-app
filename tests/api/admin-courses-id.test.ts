@@ -6,6 +6,12 @@ import { NextRequest } from 'next/server';
 import '../mocks/prisma';
 import '../mocks/auth';
 
+const { afterResponse } = vi.hoisted(() => ({ afterResponse: vi.fn() }));
+vi.mock('next/server', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('next/server')>()),
+  after: afterResponse,
+}));
+
 // Mock R2, email, and thumbnail dependencies
 vi.mock('@/lib/r2', () => ({
   getPresignedUrl: vi.fn(),
@@ -13,7 +19,7 @@ vi.mock('@/lib/r2', () => ({
 }));
 
 vi.mock('@/lib/email', () => ({
-  sendNewCourseNotification: vi.fn().mockResolvedValue(undefined),
+  sendNewCourseNotifications: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock('@/lib/thumbnail', () => ({
@@ -30,6 +36,7 @@ describe('Admin API /api/admin/courses/[id]', () => {
   beforeEach(() => {
     resetPrismaMock();
     setSession(mockAdminSession);
+    afterResponse.mockClear();
   });
 
   describe('GET', () => {
@@ -117,6 +124,37 @@ describe('Admin API /api/admin/courses/[id]', () => {
       );
       const json = await res.json();
       expect(json.title).toBe('Updated');
+    });
+
+    it('ne planifie qu’une annonce quand deux requêtes publient le même cours', async () => {
+      const draft = { id: 'abc', slug: 'yoga', isPublished: false, publishedAt: null };
+      const published = { ...draft, isPublished: true, publishedAt: new Date() };
+      prismaMock.course.findUnique.mockResolvedValue(draft);
+      prismaMock.course.updateManyAndReturn
+        .mockResolvedValueOnce([published])
+        .mockResolvedValueOnce([]);
+      prismaMock.course.update.mockResolvedValue(published);
+
+      const { PATCH } = await import('@/app/api/admin/courses/[id]/route');
+      function publishCourse() {
+        return PATCH(createRequest('http://localhost:3000/api/admin/courses/abc', {
+          method: 'PATCH',
+          body: JSON.stringify({ isPublished: true }),
+        }), routeParams('abc'));
+      }
+
+      const responses = await Promise.all([publishCourse(), publishCourse()]);
+
+      expect(responses.map((response) => response.status)).toEqual([200, 200]);
+      expect(prismaMock.course.updateManyAndReturn).toHaveBeenCalledWith({
+        where: { id: 'abc', isPublished: false, publishedAt: null },
+        data: { isPublished: true, publishedAt: expect.any(Date) },
+      });
+      expect(afterResponse).toHaveBeenCalledTimes(1);
+      expect(prismaMock.course.update).toHaveBeenCalledWith({
+        where: { id: 'abc' },
+        data: { isPublished: true },
+      });
     });
   });
 

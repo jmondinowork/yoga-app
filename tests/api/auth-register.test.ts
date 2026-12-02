@@ -1,23 +1,26 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { prismaMock, resetPrismaMock } from '../mocks/prisma';
 import { NextRequest } from 'next/server';
 
 import '../mocks/prisma';
 
+const { comparePasswords, sendVerificationEmail } = vi.hoisted(() => ({
+  comparePasswords: vi.fn(),
+  sendVerificationEmail: vi.fn(),
+}));
+
 // Mock bcrypt
 vi.mock('bcryptjs', () => ({
   default: {
     hash: vi.fn().mockResolvedValue('$2a$12$hashedpassword'),
-    compare: vi.fn(),
+    compare: comparePasswords,
   },
 }));
 
 // Mock resend
 vi.mock('resend', () => ({
   Resend: vi.fn().mockImplementation(() => ({
-    emails: {
-      send: vi.fn().mockResolvedValue({ id: 'email-123' }),
-    },
+    emails: { send: sendVerificationEmail },
   })),
 }));
 
@@ -38,6 +41,13 @@ function createRequest(body: Record<string, unknown>) {
 describe('POST /api/auth/register', () => {
   beforeEach(() => {
     resetPrismaMock();
+    vi.stubEnv('RESEND_API_KEY', 're_test_only');
+    comparePasswords.mockReset().mockResolvedValue(false);
+    sendVerificationEmail.mockReset().mockResolvedValue({ data: { id: 'email-123' }, error: null });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it('retourne 400 si email manquant', async () => {
@@ -104,6 +114,40 @@ describe('POST /api/auth/register', () => {
     const json = await res.json();
     expect(json.success).toBe(true);
     expect(json.needsVerification).toBe(true);
+    expect(sendVerificationEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ to: 'new@test.com', html: expect.stringContaining('/verification?token=') }),
+    );
+  });
+
+  it('signale un refus Resend sans annoncer que le lien a été envoyé', async () => {
+    prismaMock.user.findUnique.mockResolvedValue(null);
+    sendVerificationEmail.mockResolvedValueOnce({ data: null, error: { name: 'validation_error' } });
+
+    const { POST } = await import('@/app/api/auth/register/route');
+    const response = await POST(createRequest({
+      email: 'new@test.com',
+      password: 'ValidP@ssw0rd!',
+    }));
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: expect.stringContaining('Réessayez') });
+  });
+
+  it('renvoie le lien à un compte non vérifié avec son mot de passe existant', async () => {
+    prismaMock.user.findUnique.mockResolvedValue({
+      id: 'pending-user', email: 'new@test.com', emailVerified: null, password: 'saved-hash',
+    });
+    comparePasswords.mockResolvedValueOnce(true);
+
+    const { POST } = await import('@/app/api/auth/register/route');
+    const response = await POST(createRequest({
+      email: 'new@test.com',
+      password: 'ValidP@ssw0rd!',
+    }));
+
+    expect(response.status).toBe(201);
+    expect(prismaMock.user.create).not.toHaveBeenCalled();
+    expect(sendVerificationEmail).toHaveBeenCalledTimes(1);
   });
 
   it('crée un token de vérification email valide 24h', async () => {

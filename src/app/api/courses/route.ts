@@ -29,7 +29,11 @@ export async function GET(req: NextRequest) {
   const [courses, total] = await Promise.all([
     prisma.course.findMany({
       where,
-      orderBy: { sortOrder: 'asc' },
+      orderBy: [
+        { publishedAt: { sort: 'desc', nulls: 'last' } },
+        { createdAt: 'desc' },
+        { id: 'asc' },
+      ],
       skip: (page - 1) * limit,
       take: limit,
       select: {

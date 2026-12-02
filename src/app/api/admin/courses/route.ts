@@ -4,6 +4,7 @@ import { auth } from '@/lib/auth';
 import { prisma } from '@/lib/prisma';
 import { z } from 'zod/v4';
 import { generateThumbnailFromVideo } from '@/lib/thumbnail';
+import { scheduleNewCourseNotifications } from '@/lib/course-notifications';
 
 // Schéma de validation
 const courseSchema = z.object({
@@ -14,7 +15,7 @@ const courseSchema = z.object({
   videoUrl: z.string().optional(),
   duration: z.number().int().positive('La durée doit être positive'),
   theme: z.string().min(2),
-  price: z.number().min(0).optional(),
+  price: z.number().min(0).optional().nullable(),
   includedInSubscription: z.boolean().default(true),
   availableForRental: z.boolean().default(true),
   isPublished: z.boolean().default(false),
@@ -122,7 +123,9 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const course = await prisma.course.create({ data });
+    const course = await prisma.course.create({
+      data: { ...data, publishedAt: data.isPublished ? new Date() : null },
+    });
 
     // Auto-generate thumbnail from video first frame if no thumbnail provided
     if (!data.thumbnail && data.videoUrl) {
@@ -135,6 +138,7 @@ export async function POST(req: NextRequest) {
     }
 
     revalidateTag('admin-dashboard', 'max');
+    if (course.isPublished) scheduleNewCourseNotifications([course]);
     return NextResponse.json(course, { status: 201 });
   } catch (error) {
     if (error instanceof z.ZodError) {
@@ -172,10 +176,22 @@ export async function PATCH(req: NextRequest) {
     const body = await req.json();
     const { ids, data } = bulkUpdateSchema.parse(body);
 
-    await prisma.course.updateMany({
-      where: { id: { in: ids } },
-      data,
-    });
+    if (data.isPublished === true) {
+      const newlyPublished = await prisma.$transaction(async (tx) => {
+        const courses = await tx.course.updateManyAndReturn({
+          where: { id: { in: ids }, isPublished: false, publishedAt: null },
+          data: { ...data, publishedAt: new Date() },
+        });
+        await tx.course.updateMany({
+          where: { id: { in: ids, notIn: courses.map((course) => course.id) } },
+          data,
+        });
+        return courses;
+      });
+      scheduleNewCourseNotifications(newlyPublished);
+    } else {
+      await prisma.course.updateMany({ where: { id: { in: ids } }, data });
+    }
 
     revalidateTag('admin-dashboard', 'max');
     return NextResponse.json({ success: true, count: ids.length });

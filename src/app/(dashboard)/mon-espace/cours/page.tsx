@@ -28,7 +28,11 @@ export default async function MesCoursPage() {
     }),
     prisma.course.findMany({
       where: { isPublished: true },
-      orderBy: { sortOrder: "asc" },
+      orderBy: [
+        { publishedAt: { sort: "desc", nulls: "last" } },
+        { createdAt: "desc" },
+        { id: "asc" },
+      ],
     }),
     prisma.videoProgress.findMany({
       where: { userId },

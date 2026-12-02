@@ -1,6 +1,7 @@
-import { Resend } from "resend";
+import { Resend, type CreateBatchEmailOptions } from "resend";
 
-const resend = new Resend(process.env.RESEND_API_KEY);
+const apiKey = process.env.RESEND_API_KEY;
+const resend = apiKey ? new Resend(apiKey) : null;
 
 const FROM = process.env.RESEND_FROM_EMAIL ?? "Prana Motion <noreply@pranamotionyoga.fr>";
 const APP_URL = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
@@ -345,7 +346,7 @@ export async function sendInvitationEmail(opts: {
   role: "USER" | "ADMIN";
   invitationUrl: string;
 }) {
-  if (!process.env.RESEND_API_KEY) return;
+  if (!resend) return;
 
   await resend.emails.send({
     from: FROM,
@@ -361,37 +362,59 @@ export async function sendInvitationEmail(opts: {
 
 // ─── Envoi helpers ─────────────────────────────────────────────────
 
-export async function sendNewCourseNotification(opts: {
-  courseTitle: string;
-  courseSlug: string;
-  courseDuration: number;
-  courseTheme: string;
-  courseThumbnail?: string | null;
-  recipients: { email: string; name: string | null }[];
-}) {
-  if (!process.env.RESEND_API_KEY) return;
+type PublishedCourse = {
+  title: string;
+  slug: string;
+  duration: number;
+  theme: string;
+  thumbnail: string | null;
+};
 
-  const results = await Promise.allSettled(
-    opts.recipients.map((user) =>
-      resend.emails.send({
-        from: FROM,
-        to: user.email,
-        subject: `Nouveau cours : ${opts.courseTitle}`,
-        html: newCourseEmailHtml({
-          userName: user.name ?? "",
-          courseTitle: opts.courseTitle,
-          courseSlug: opts.courseSlug,
-          courseDuration: opts.courseDuration,
-          courseTheme: opts.courseTheme,
-          courseThumbnail: opts.courseThumbnail,
-        }),
-      })
-    )
+export async function sendNewCourseNotifications(
+  courses: PublishedCourse[],
+  recipients: { email: string; name: string | null }[],
+) {
+  if (courses.length === 0 || recipients.length === 0) return;
+  if (!resend) {
+    console.error("[EMAIL_NEW_COURSE] Missing Resend API key");
+    return;
+  }
+
+  const emails = courses.flatMap((course) =>
+    recipients.map((user): CreateBatchEmailOptions => ({
+      from: FROM,
+      to: user.email,
+      subject: `Nouveau cours : ${course.title}`,
+      html: newCourseEmailHtml({
+        userName: user.name ?? "",
+        courseTitle: course.title,
+        courseSlug: course.slug,
+        courseDuration: course.duration,
+        courseTheme: course.theme,
+        courseThumbnail: course.thumbnail,
+      }),
+    })),
   );
 
-  const failed = results.filter((r) => r.status === "rejected").length;
-  if (failed > 0) {
-    console.error(`[EMAIL] ${failed}/${opts.recipients.length} emails failed for new course`);
+  const batchSize = 100;
+  for (let offset = 0; offset < emails.length; offset += batchSize) {
+    const batch = emails.slice(offset, offset + batchSize);
+    try {
+      const { data, error } = await resend.batch.send(batch, { batchValidation: "permissive" });
+      if (error) {
+        console.error("[EMAIL_NEW_COURSE] Resend rejected batch", {
+          reason: error.name,
+          failed: batch.length,
+        });
+      } else if (data.errors?.length) {
+        console.error("[EMAIL_NEW_COURSE] Resend rejected some emails", {
+          failed: data.errors.length,
+          total: batch.length,
+        });
+      }
+    } catch {
+      console.error("[EMAIL_NEW_COURSE] Resend request failed", { failed: batch.length });
+    }
   }
 }
 
@@ -402,7 +425,7 @@ export async function sendNewFormationNotification(opts: {
   formationPrice?: number | null;
   recipients: { email: string; name: string | null }[];
 }) {
-  if (!process.env.RESEND_API_KEY) return;
+  if (!resend) return;
 
   const results = await Promise.allSettled(
     opts.recipients.map((user) =>
@@ -497,7 +520,7 @@ export async function sendResetPasswordEmail(opts: {
   email: string;
   resetUrl: string;
 }) {
-  if (!process.env.RESEND_API_KEY) return;
+  if (!resend) return;
 
   await resend.emails.send({
     from: FROM,

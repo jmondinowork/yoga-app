@@ -4,7 +4,7 @@ import { auth } from '@/lib/auth';
 import { prisma } from '@/lib/prisma';
 import { deleteR2Folder, deleteFromR2 } from '@/lib/r2';
 import { z } from 'zod/v4';
-import { sendNewCourseNotification } from '@/lib/email';
+import { scheduleNewCourseNotifications } from '@/lib/course-notifications';
 import { generateThumbnailFromVideo } from '@/lib/thumbnail';
 
 const updateCourseSchema = z.object({
@@ -96,7 +96,13 @@ export async function PATCH(
       }
     }
 
-    const course = await prisma.course.update({
+    const newlyPublished = data.isPublished === true
+      ? await prisma.course.updateManyAndReturn({
+          where: { id, isPublished: false, publishedAt: null },
+          data: { ...data, publishedAt: new Date() },
+        })
+      : [];
+    const course = newlyPublished[0] ?? await prisma.course.update({
       where: { id },
       data,
     });
@@ -121,23 +127,8 @@ export async function PATCH(
       }).catch((err) => console.error('[AUTO_THUMBNAIL_ERROR]', err));
     }
 
-    // Envoyer email de notification si le cours vient d'être publié
-    if (data.isPublished === true && !existing.isPublished) {
-      const recipients = await prisma.user.findMany({
-        where: { notifNewCourses: true },
-        select: { email: true, name: true },
-      });
-      sendNewCourseNotification({
-        courseTitle: course.title,
-        courseSlug: course.slug,
-        courseDuration: course.duration,
-        courseTheme: course.theme,
-        courseThumbnail: course.thumbnail,
-        recipients,
-      }).catch((err) => console.error('[EMAIL_NOTIF_ERROR]', err));
-    }
-
     revalidateTag('admin-dashboard', 'max');
+    scheduleNewCourseNotifications(newlyPublished);
     return NextResponse.json(course);
   } catch (error) {
     if (error instanceof z.ZodError) {

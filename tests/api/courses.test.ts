@@ -2,15 +2,8 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { prismaMock, resetPrismaMock } from '../mocks/prisma';
 import { NextRequest } from 'next/server';
 
-import '../mocks/prisma';
-import { NextRequest } from 'next/server';
-
-// Must import mock before the module under test
-import '../mocks/prisma';
-
-// Mock R2 presigned URLs
 vi.mock('@/lib/r2', () => ({
-  getPresignedUrl: vi.fn((key: string) => Promise.resolve(`https://r2.example.com/${key}`)),
+  resolveThumbnail: vi.fn((key: string | null) => key && `https://r2.example.com/${key}`),
 }));
 
 function createGetRequest(url: string, init?: RequestInit) {
@@ -83,7 +76,15 @@ describe('GET /api/courses', () => {
     expect(json.pagination.limit).toBe(10);
     expect(json.pagination.totalPages).toBe(5);
     expect(prismaMock.course.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({ skip: 20, take: 10 })
+      expect.objectContaining({
+        orderBy: [
+          { publishedAt: { sort: 'desc', nulls: 'last' } },
+          { createdAt: 'desc' },
+          { id: 'asc' },
+        ],
+        skip: 20,
+        take: 10,
+      })
     );
   });
 });

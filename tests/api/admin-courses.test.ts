@@ -6,6 +6,16 @@ import { NextRequest } from 'next/server';
 import '../mocks/prisma';
 import '../mocks/auth';
 
+const { afterResponse, sendNewCourseNotifications } = vi.hoisted(() => ({
+  afterResponse: vi.fn<(callback: () => Promise<void>) => void>(),
+  sendNewCourseNotifications: vi.fn().mockResolvedValue(undefined),
+}));
+vi.mock('next/server', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('next/server')>()),
+  after: afterResponse,
+}));
+vi.mock('@/lib/email', () => ({ sendNewCourseNotifications }));
+
 function createRequest(url: string, init?: RequestInit) {
   return new NextRequest(new URL(url, 'http://localhost:3000'), init);
 }
@@ -14,6 +24,8 @@ describe('Admin API /api/admin/courses', () => {
   beforeEach(() => {
     resetPrismaMock();
     setSession(mockAdminSession);
+    afterResponse.mockClear();
+    sendNewCourseNotifications.mockClear();
   });
 
   describe('GET', () => {
@@ -137,12 +149,52 @@ describe('Admin API /api/admin/courses', () => {
       expect(res.status).toBe(201);
       const json = await res.json();
       expect(json.title).toBe('Yoga Matinal');
+      expect(afterResponse).not.toHaveBeenCalled();
+    });
+
+    it('annonce aux comptes vérifiés inscrits aux notifications un cours créé directement publié', async () => {
+      const { POST } = await import('@/app/api/admin/courses/route');
+      const course = {
+        id: 'course',
+        title: 'Yoga Matinal',
+        slug: 'yoga-matinal',
+        description: 'Un cours du matin pour commencer la journée.',
+        duration: 30,
+        theme: 'Hatha',
+        price: null,
+        isPublished: true,
+      };
+      prismaMock.course.findUnique.mockResolvedValue(null);
+      prismaMock.course.create.mockResolvedValue(course);
+      const recipients = [{ email: 'member@example.com', name: 'Élève' }];
+      prismaMock.user.findMany.mockResolvedValue(recipients);
+
+      const response = await POST(createRequest('http://localhost:3000/api/admin/courses', {
+        method: 'POST',
+        body: JSON.stringify(course),
+      }));
+
+      expect(response.status).toBe(201);
+      expect(prismaMock.course.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ price: null, publishedAt: expect.any(Date) }),
+      });
+      expect(afterResponse).toHaveBeenCalledTimes(1);
+      expect(sendNewCourseNotifications).not.toHaveBeenCalled();
+      await afterResponse.mock.calls[0][0]();
+      expect(prismaMock.user.findMany).toHaveBeenCalledWith({
+        where: { notifNewCourses: true, emailVerified: { not: null } },
+        select: { email: true, name: true },
+      });
+      expect(sendNewCourseNotifications).toHaveBeenCalledWith([course], recipients);
     });
   });
 
   describe('PATCH (bulk)', () => {
     it('met à jour en lots', async () => {
       prismaMock.course.updateMany.mockResolvedValue({ count: 3 });
+      const newCourse = { id: 'a', title: 'Yoga doux' };
+      prismaMock.course.updateManyAndReturn.mockResolvedValue([newCourse]);
+      prismaMock.user.findMany.mockResolvedValue([{ email: 'member@example.com', name: null }]);
 
       const { PATCH } = await import('@/app/api/admin/courses/route');
       const res = await PATCH(createRequest('http://localhost:3000/api/admin/courses', {
@@ -156,6 +208,17 @@ describe('Admin API /api/admin/courses', () => {
       const json = await res.json();
       expect(json.success).toBe(true);
       expect(json.count).toBe(3);
+      expect(prismaMock.course.updateManyAndReturn).toHaveBeenCalledWith({
+        where: { id: { in: ['a', 'b', 'c'] }, isPublished: false, publishedAt: null },
+        data: expect.objectContaining({ price: 29.99, isPublished: true, publishedAt: expect.any(Date) }),
+      });
+      expect(prismaMock.course.updateMany).toHaveBeenCalledWith({
+        where: { id: { in: ['a', 'b', 'c'], notIn: ['a'] } },
+        data: { price: 29.99, isPublished: true },
+      });
+      expect(afterResponse).toHaveBeenCalledTimes(1);
+      await afterResponse.mock.calls[0][0]();
+      expect(sendNewCourseNotifications).toHaveBeenCalledWith([newCourse], expect.any(Array));
     });
 
     it('met à jour le prix à null (suppression du prix)', async () => {
