@@ -79,6 +79,7 @@ model User {
   progress               VideoProgress[]
   formationVideoProgress FormationVideoProgress[]
   eventRegistrations     EventRegistration[]
+  promotionRedemptions   PromotionRedemption[]
 }
 
 enum Role {
@@ -194,6 +195,7 @@ model Purchase {
   formationId     String?
   amount          Float
   stripePaymentId String
+  stripeCheckoutSessionId String? @unique
   expiresAt       DateTime? // Location 72h pour les cours (null = accès permanent, ex: formations)
 
   createdAt DateTime @default(now())
@@ -201,6 +203,39 @@ model Purchase {
   user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
   course    Course?    @relation(fields: [courseId], references: [id], onDelete: Cascade)
   formation Formation? @relation(fields: [formationId], references: [id], onDelete: Cascade)
+}
+
+enum PromotionTargetType {
+  COURSE
+  FORMATION
+}
+
+model PromotionCode {
+  id                    String               @id @default(cuid())
+  code                  String               @unique
+  percentOff            Int
+  maxUses               Int
+  targetType            PromotionTargetType
+  targetId              String
+  targetTitle           String
+  stripeProductId       String
+  stripePromotionCodeId String               @unique
+  createdAt             DateTime             @default(now())
+
+  redemptions PromotionRedemption[]
+}
+
+model PromotionRedemption {
+  stripeCheckoutSessionId String   @id
+  promotionCodeId         String
+  userId                  String?
+  usedAt                  DateTime @default(now())
+
+  promotionCode PromotionCode @relation(fields: [promotionCodeId], references: [id], onDelete: Restrict)
+  user          User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([promotionCodeId, usedAt])
+  @@index([userId])
 }
 
 model VideoProgress {

@@ -44,6 +44,7 @@ function createWebhookRequest(body: string) {
 describe('POST /api/stripe/webhook', () => {
   beforeEach(() => {
     resetPrismaMock();
+    prismaMock.$transaction.mockClear();
     stripeWebhooksConstructEvent.mockReset();
     stripeSubscriptionsRetrieve.mockReset();
   });
@@ -83,9 +84,11 @@ describe('POST /api/stripe/webhook', () => {
         type: 'checkout.session.completed',
         data: {
           object: {
+            id: 'cs_course_1',
             metadata: { userId: 'user-1', type: 'course', itemId: 'c-1' },
             amount_total: 599,
             payment_intent: 'pi_course_123',
+            payment_status: 'paid',
             mode: 'payment',
           },
         },
@@ -120,9 +123,11 @@ describe('POST /api/stripe/webhook', () => {
         type: 'checkout.session.completed',
         data: {
           object: {
+            id: 'cs_formation_1',
             metadata: { userId: 'user-1', type: 'formation', itemId: 'f-1' },
             amount_total: 20000,
             payment_intent: 'pi_formation_123',
+            payment_status: 'paid',
             mode: 'payment',
           },
         },
@@ -146,6 +151,115 @@ describe('POST /api/stripe/webhook', () => {
       // Formation: pas de expiresAt
       const callArgs = prismaMock.purchase.create.mock.calls[0][0].data;
       expect(callArgs.expiresAt).toBeUndefined();
+    });
+
+    describe('commande avec un code promo', () => {
+      const completedAt = 1797200000;
+      const checkoutSession = {
+        id: 'cs_redeemed_100',
+        metadata: {
+          userId: 'user-1',
+          type: 'formation',
+          itemId: 'f-1',
+          promotionCodeId: 'promotion-1',
+        },
+        mode: 'payment',
+        amount_total: 0,
+        payment_status: 'no_payment_required',
+        payment_intent: null,
+      };
+
+      function mockCheckout(overrides = {}) {
+        stripeWebhooksConstructEvent.mockReturnValue({
+          id: 'evt_redeemed_100',
+          created: completedAt,
+          type: 'checkout.session.completed',
+          data: { object: { ...checkoutSession, ...overrides } },
+        });
+      }
+
+      it.each(['no_payment_required', 'paid'])(
+        'ouvre l’accès à 100 %% sans PaymentIntent et inscrit l’utilisation (%s)',
+        async (payment_status) => {
+          mockCheckout({ payment_status });
+
+          const { POST } = await import('@/app/api/stripe/webhook/route');
+          const res = await POST(createWebhookRequest('{}'));
+
+          expect(res.status).toBe(200);
+          expect(prismaMock.$transaction).toHaveBeenCalledOnce();
+          expect(prismaMock.purchase.create).toHaveBeenCalledWith({
+            data: {
+              userId: 'user-1',
+              formationId: 'f-1',
+              amount: 0,
+              stripePaymentId: checkoutSession.id,
+              stripeCheckoutSessionId: checkoutSession.id,
+            },
+          });
+          expect(prismaMock.promotionRedemption.create).toHaveBeenCalledWith({
+            data: {
+              promotionCodeId: 'promotion-1',
+              stripeCheckoutSessionId: checkoutSession.id,
+              userId: 'user-1',
+              usedAt: new Date(completedAt * 1000),
+            },
+          });
+        }
+      );
+
+      it('conserve le PaymentIntent et le montant remisé pour un achat payé', async () => {
+        mockCheckout({
+          amount_total: 18000,
+          payment_status: 'paid',
+          payment_intent: { id: 'pi_redeemed' },
+        });
+
+        const { POST } = await import('@/app/api/stripe/webhook/route');
+        const res = await POST(createWebhookRequest('{}'));
+
+        expect(res.status).toBe(200);
+        expect(prismaMock.purchase.create).toHaveBeenCalledWith({
+          data: expect.objectContaining({ amount: 180, stripePaymentId: 'pi_redeemed' }),
+        });
+        expect(prismaMock.promotionRedemption.create).toHaveBeenCalledOnce();
+      });
+
+      it('laisse Stripe réessayer après un échec d’enregistrement', async () => {
+        mockCheckout();
+        prismaMock.promotionRedemption.create.mockRejectedValueOnce(new Error('Database unavailable'));
+
+        const { POST } = await import('@/app/api/stripe/webhook/route');
+        expect((await POST(createWebhookRequest('{}'))).status).toBe(500);
+        expect((await POST(createWebhookRequest('{}'))).status).toBe(200);
+        expect(prismaMock.$transaction).toHaveBeenCalledTimes(2);
+      });
+
+      it('ignore la même session déjà validée par un autre événement Stripe', async () => {
+        mockCheckout();
+        prismaMock.purchase.create.mockRejectedValue(Object.assign(new Error('Unique constraint'), { code: 'P2002' }));
+
+        const { POST } = await import('@/app/api/stripe/webhook/route');
+        expect((await POST(createWebhookRequest('{}'))).status).toBe(200);
+        expect(prismaMock.promotionRedemption.create).not.toHaveBeenCalled();
+      });
+
+      it('ne consomme aucun accès si le paiement est encore en attente', async () => {
+        mockCheckout({ amount_total: 18000, payment_status: 'unpaid' });
+
+        const { POST } = await import('@/app/api/stripe/webhook/route');
+        expect((await POST(createWebhookRequest('{}'))).status).toBe(200);
+        expect(prismaMock.$transaction).not.toHaveBeenCalled();
+        expect(prismaMock.promotionRedemption.create).not.toHaveBeenCalled();
+      });
+
+      it.each([-1, 0.5])('refuse un montant total invalide (%s)', async (amount_total) => {
+        mockCheckout({ amount_total, payment_status: 'paid' });
+
+        const { POST } = await import('@/app/api/stripe/webhook/route');
+        expect((await POST(createWebhookRequest('{}'))).status).toBe(500);
+        expect(prismaMock.$transaction).not.toHaveBeenCalled();
+      });
     });
 
     it('crée un abonnement via checkout.session.completed', async () => {

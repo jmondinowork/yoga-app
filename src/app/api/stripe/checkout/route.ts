@@ -3,6 +3,7 @@ import Stripe from 'stripe';
 import { auth } from '@/lib/auth';
 import { SIMULATE_PAYMENTS, stripe, getPlans } from '@/lib/stripe';
 import { prisma } from '@/lib/prisma';
+import { promotionCodeSchema } from '@/lib/promotion-code';
 import { rateLimit, rateLimitResponse } from '@/lib/rate-limit';
 
 // ─── Simulation : crée directement les enregistrements en base ───
@@ -152,7 +153,22 @@ export async function POST(req: NextRequest) {
     if (!rl.allowed) return rateLimitResponse(rl.resetAt);
 
     const body = await req.json();
-    const { type, planId, courseId } = body;
+    const { type, planId, courseId, promoCode } = body;
+    const hasPromotionCode = typeof promoCode === 'string'
+      ? promoCode.trim().length > 0
+      : promoCode !== undefined;
+    const parsedCode = hasPromotionCode ? promotionCodeSchema.safeParse(promoCode) : null;
+
+    if (parsedCode && (!parsedCode.success || (type !== 'course' && type !== 'formation'))) {
+      return NextResponse.json({ error: 'Code promo invalide.' }, { status: 400 });
+    }
+
+    if (parsedCode && SIMULATE_PAYMENTS) {
+      return NextResponse.json(
+        { error: 'Les codes promo nécessitent le paiement Stripe.' },
+        { status: 400 }
+      );
+    }
 
     const user = await prisma.user.findUnique({
       where: { id: session.user.id },
@@ -173,6 +189,39 @@ export async function POST(req: NextRequest) {
     }
 
     // ─── Mode Stripe réel ───
+
+    const promotion = parsedCode?.success
+      ? await prisma.promotionCode.findUnique({
+          where: { code: parsedCode.data },
+          select: {
+            id: true,
+            targetType: true,
+            targetId: true,
+            maxUses: true,
+            stripeProductId: true,
+            stripePromotionCodeId: true,
+            _count: { select: { redemptions: true } },
+          },
+        })
+      : null;
+
+    if (parsedCode && (
+      !promotion ||
+      promotion.targetType !== (type === 'course' ? 'COURSE' : 'FORMATION') ||
+      promotion.targetId !== courseId
+    )) {
+      return NextResponse.json(
+        { error: 'Ce code promo ne s’applique pas à cet achat.' },
+        { status: 400 }
+      );
+    }
+
+    if (promotion && promotion._count.redemptions >= promotion.maxUses) {
+      return NextResponse.json(
+        { error: 'Ce code promo a atteint sa limite d’utilisations.' },
+        { status: 400 }
+      );
+    }
 
     // Créer ou récupérer le client Stripe
     let stripeCustomerId = user.stripeCustomerId;
@@ -280,6 +329,10 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      if (promotion && !item.isPublished) {
+        return NextResponse.json({ error: 'Ce contenu n’est pas disponible.' }, { status: 400 });
+      }
+
       // Vérifier si déjà loué/acheté
       if (type === 'course') {
         const existingRental = await prisma.purchase.findFirst({
@@ -311,13 +364,16 @@ export async function POST(req: NextRequest) {
           {
             price_data: {
               currency: 'eur',
-              product_data: {
-                name: itemName,
-                description:
-                  type === 'course'
-                    ? `Location 72h du cours "${itemName}"`
-                    : `Accès illimité à la formation "${itemName}"`,
-              },
+              ...(promotion
+                ? { product: promotion.stripeProductId }
+                : {
+                    product_data: {
+                      name: itemName,
+                      description: type === 'course'
+                        ? `Location 72h du cours "${itemName}"`
+                        : `Accès illimité à la formation "${itemName}"`,
+                    },
+                  }),
               unit_amount: itemPrice,
             },
             quantity: 1,
@@ -327,7 +383,9 @@ export async function POST(req: NextRequest) {
           userId: user.id,
           type,
           itemId: item.id,
+          ...(promotion ? { promotionCodeId: promotion.id } : {}),
         },
+        ...(promotion ? { discounts: [{ promotion_code: promotion.stripePromotionCodeId }] } : {}),
         success_url: `${baseUrl}/mon-espace?success=true&type=${type}`,
         cancel_url: `${baseUrl}/${type === 'course' ? 'cours' : 'formations'}/${item.slug}?canceled=true`,
         locale: 'fr',
@@ -354,6 +412,13 @@ export async function POST(req: NextRequest) {
     }
 
     if (error instanceof Stripe.errors.StripeInvalidRequestError) {
+      if (error.param?.startsWith('discounts') || error.code === 'promotion_code_invalid') {
+        return NextResponse.json(
+          { error: 'Ce code promo n’est plus disponible pour cet achat.' },
+          { status: 400 }
+        );
+      }
+
       console.error('[STRIPE_CHECKOUT_INVALID_REQUEST]', error.message);
       return NextResponse.json(
         { error: 'Requête de paiement invalide.' },

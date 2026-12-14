@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { prismaMock, resetPrismaMock } from '../mocks/prisma';
 import { mockSession, setSession } from '../mocks/auth';
 import { NextRequest } from 'next/server';
+import Stripe from 'stripe';
 
 import '../mocks/prisma';
 import '../mocks/auth';
@@ -167,6 +168,7 @@ describe('POST /api/stripe/checkout (mode Stripe réel)', () => {
         title: 'Yoga Vinyasa',
         slug: 'yoga-vinyasa',
         price: 5.99,
+        availableForRental: true,
       });
       prismaMock.purchase.findFirst.mockResolvedValue(null);
       stripeCheckoutCreate.mockResolvedValue({ url: 'https://checkout.stripe.com/course' });
@@ -198,7 +200,13 @@ describe('POST /api/stripe/checkout (mode Stripe réel)', () => {
     });
 
     it('rejette si location active existante', async () => {
-      prismaMock.course.findUnique.mockResolvedValue({ id: 'c-1', title: 'Yoga', slug: 'yoga', price: 5.99 });
+      prismaMock.course.findUnique.mockResolvedValue({
+        id: 'c-1',
+        title: 'Yoga',
+        slug: 'yoga',
+        price: 5.99,
+        availableForRental: true,
+      });
       prismaMock.purchase.findFirst.mockResolvedValue({ id: 'rental-1' });
 
       const { POST } = await import('@/app/api/stripe/checkout/route');
@@ -233,6 +241,7 @@ describe('POST /api/stripe/checkout (mode Stripe réel)', () => {
       const json = await res.json();
 
       expect(res.status).toBe(200);
+      expect(json.url).toBe('https://checkout.stripe.com/formation');
       expect(stripeCheckoutCreate).toHaveBeenCalledWith(
         expect.objectContaining({
           mode: 'payment',
@@ -260,6 +269,114 @@ describe('POST /api/stripe/checkout (mode Stripe réel)', () => {
       expect(res.status).toBe(400);
       const json = await res.json();
       expect(json.error).toContain('déjà acheté');
+    });
+  });
+
+  describe('Codes promo sur les achats unitaires', () => {
+    const promotion = {
+      id: 'promotion-1',
+      targetType: 'FORMATION',
+      targetId: 'f-1',
+      maxUses: 2,
+      stripeProductId: 'prod_formation',
+      stripePromotionCodeId: 'promo_formation',
+      _count: { redemptions: 1 },
+    };
+
+    beforeEach(() => {
+      prismaMock.user.findUnique.mockResolvedValue({
+        id: 'user-1',
+        email: 'test@test.com',
+        stripeCustomerId: 'cus_123',
+      });
+      prismaMock.formation.findUnique.mockResolvedValue({
+        id: 'f-1',
+        title: 'Yoga Prénatal',
+        slug: 'yoga-prenatal',
+        price: 200,
+        isPublished: true,
+      });
+      prismaMock.purchase.findFirst.mockResolvedValue(null);
+      prismaMock.promotionCode.findUnique.mockResolvedValue(promotion);
+    });
+
+    it('applique le code sur le produit Stripe correspondant', async () => {
+      stripeCheckoutCreate.mockResolvedValue({ url: 'https://checkout.stripe.com/promo' });
+
+      const { POST } = await import('@/app/api/stripe/checkout/route');
+      const res = await POST(createRequest({
+        type: 'formation',
+        courseId: 'f-1',
+        promoCode: ' yoga-100 ',
+      }));
+
+      expect(res.status).toBe(200);
+      expect(prismaMock.promotionCode.findUnique).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { code: 'YOGA-100' } })
+      );
+      expect(stripeCheckoutCreate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          discounts: [{ promotion_code: 'promo_formation' }],
+          line_items: [{
+            price_data: { product: 'prod_formation', currency: 'eur', unit_amount: 20000 },
+            quantity: 1,
+          }],
+          metadata: {
+            userId: 'user-1',
+            type: 'formation',
+            itemId: 'f-1',
+            promotionCodeId: 'promotion-1',
+          },
+        })
+      );
+    });
+
+    it('refuse le code pour un autre contenu', async () => {
+      const { POST } = await import('@/app/api/stripe/checkout/route');
+      const res = await POST(createRequest({
+        type: 'formation',
+        courseId: 'f-other',
+        promoCode: 'YOGA-100',
+      }));
+
+      expect(res.status).toBe(400);
+      expect(stripeCheckoutCreate).not.toHaveBeenCalled();
+    });
+
+    it('refuse le code dont le nombre d’utilisations est atteint', async () => {
+      prismaMock.promotionCode.findUnique.mockResolvedValue({
+        ...promotion,
+        _count: { redemptions: 2 },
+      });
+
+      const { POST } = await import('@/app/api/stripe/checkout/route');
+      const res = await POST(createRequest({
+        type: 'formation',
+        courseId: 'f-1',
+        promoCode: 'YOGA-100',
+      }));
+
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toContain('limite d’utilisations');
+      expect(stripeCheckoutCreate).not.toHaveBeenCalled();
+    });
+
+    it('restitue le refus de Stripe si la limite vient d’être atteinte', async () => {
+      stripeCheckoutCreate.mockRejectedValue(new Stripe.errors.StripeInvalidRequestError({
+        type: 'invalid_request_error',
+        message: 'Maximum redemptions reached.',
+        param: 'discounts[0][promotion_code]',
+      }));
+
+      const { POST } = await import('@/app/api/stripe/checkout/route');
+      const res = await POST(createRequest({
+        type: 'formation',
+        courseId: 'f-1',
+        promoCode: 'YOGA-100',
+      }));
+
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toContain('code promo');
     });
   });
 });

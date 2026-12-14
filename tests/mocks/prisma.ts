@@ -58,6 +58,14 @@ export const prismaMock = {
     count: vi.fn(),
     aggregate: vi.fn(),
   },
+  promotionCode: {
+    findUnique: vi.fn(),
+    findMany: vi.fn(),
+    create: vi.fn(),
+  },
+  promotionRedemption: {
+    create: vi.fn(),
+  },
   videoProgress: {
     findUnique: vi.fn(),
     findFirst: vi.fn(),

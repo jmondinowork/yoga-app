@@ -19,15 +19,20 @@ export default function ConnexionPage() {
     setLoading(true);
     setError("");
     try {
+      const callbackUrl = new URLSearchParams(window.location.search).get("callbackUrl");
+      const redirectTo = callbackUrl && (callbackUrl.startsWith("/cours/") || callbackUrl.startsWith("/formations/"))
+        ? callbackUrl
+        : "/mon-espace";
       const result = await signIn("credentials", {
         email,
         password,
         redirect: false,
+        redirectTo,
       });
       if (result?.error) {
         setError("Email ou mot de passe incorrect");
       } else {
-        window.location.href = "/mon-espace";
+        window.location.href = result?.url ?? "/mon-espace";
       }
     } catch {
       setError("Une erreur est survenue");

@@ -6,6 +6,70 @@ import { prisma } from '@/lib/prisma';
 
 const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
 
+function isUniqueConflict(error: unknown) {
+  return error !== null && typeof error === 'object' && 'code' in error && error.code === 'P2002';
+}
+
+async function fulfillPurchase(
+  event: Stripe.Event,
+  session: Stripe.Checkout.Session,
+  type: 'course' | 'formation',
+) {
+  const { userId, itemId, promotionCodeId } = session.metadata ?? {};
+  const { amount_total: amountTotal, id: stripeCheckoutSessionId, payment_status: paymentStatus } = session;
+  if (!userId || !itemId || (paymentStatus !== 'paid' && paymentStatus !== 'no_payment_required')) return;
+
+  const paymentIntentId = typeof session.payment_intent === 'string'
+    ? session.payment_intent
+    : session.payment_intent?.id;
+
+  if (
+    !stripeCheckoutSessionId ||
+    amountTotal == null ||
+    !Number.isSafeInteger(amountTotal) ||
+    amountTotal < 0 ||
+    (amountTotal > 0 && (paymentStatus !== 'paid' || !paymentIntentId))
+  ) {
+    throw new Error('Données de commande Stripe incomplètes.');
+  }
+
+  // Une commande gratuite n’a pas de PaymentIntent et conserve la référence Checkout.
+  const stripePaymentId = paymentIntentId ?? stripeCheckoutSessionId;
+  const expiresAt = type === 'course'
+    ? new Date(Date.now() + 72 * 60 * 60 * 1000)
+    : undefined;
+
+  try {
+    await prisma.$transaction(async (tx) => {
+      await tx.stripeEvent.create({ data: { id: event.id } });
+      await tx.purchase.create({
+        data: {
+          userId,
+          ...(type === 'course' ? { courseId: itemId } : { formationId: itemId }),
+          amount: amountTotal / 100,
+          stripePaymentId,
+          stripeCheckoutSessionId,
+          ...(expiresAt ? { expiresAt } : {}),
+        },
+      });
+
+      if (promotionCodeId) {
+        await tx.promotionRedemption.create({
+          data: {
+            promotionCodeId,
+            userId,
+            stripeCheckoutSessionId,
+            usedAt: new Date(event.created * 1000),
+          },
+        });
+      }
+    });
+  } catch (error) {
+    // Un autre événement Stripe peut déjà avoir validé cette session.
+    if (!isUniqueConflict(error)) throw error;
+  }
+}
+
 // Helper: récupérer les dates de période depuis les items d'un abonnement
 async function getSubscriptionPeriod(subscriptionId: string) {
   const sub = await stripe.subscriptions.retrieve(subscriptionId, {
@@ -52,47 +116,32 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // Idempotence atomique : ignorer les événements déjà traités
   try {
-    await prisma.stripeEvent.create({ data: { id: event.id } });
-  } catch (err: unknown) {
-    // P2002 = unique constraint violation → événement déjà traité
-    if (err && typeof err === 'object' && 'code' in err && (err as { code: string }).code === 'P2002') {
-      return NextResponse.json({ received: true });
-    }
-    throw err;
-  }
+    if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
+      const session = event.data.object;
+      const type = session.metadata?.type;
 
-  try {
+      if (session.mode === 'payment' && (type === 'course' || type === 'formation')) {
+        await fulfillPurchase(event, session, type);
+        return NextResponse.json({ received: true });
+      }
+    }
+
+    try {
+      await prisma.stripeEvent.create({ data: { id: event.id } });
+    } catch (error) {
+      if (isUniqueConflict(error)) return NextResponse.json({ received: true });
+      throw error;
+    }
+
     switch (event.type) {
-      // ─── Paiement unitaire réussi ───
+      // ─── Nouvel abonnement ───
       case 'checkout.session.completed': {
         const session = event.data.object as Stripe.Checkout.Session;
-        const { userId, type, itemId, planId } = session.metadata || {};
+        const { userId, planId } = session.metadata || {};
 
         if (!userId) break;
 
-        // Achat unitaire
-        if (type === 'course' || type === 'formation') {
-          // Location 72h pour les cours, accès permanent pour les formations
-          const expiresAt = type === 'course'
-            ? new Date(Date.now() + 72 * 60 * 60 * 1000)
-            : undefined;
-
-          await prisma.purchase.create({
-            data: {
-              userId,
-              ...(type === 'course'
-                ? { courseId: itemId }
-                : { formationId: itemId }),
-              amount: (session.amount_total || 0) / 100,
-              stripePaymentId: session.payment_intent as string,
-              ...(expiresAt ? { expiresAt } : {}),
-            },
-          });
-        }
-
-        // Nouvel abonnement
         if (session.mode === 'subscription' && planId) {
           const subscriptionId = session.subscription as string;
           const period = await getSubscriptionPeriod(subscriptionId);
