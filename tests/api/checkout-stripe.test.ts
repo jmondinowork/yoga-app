@@ -93,6 +93,15 @@ describe('POST /api/stripe/checkout (mode Stripe réel)', () => {
   });
 
   describe('Abonnement Stripe', () => {
+    const subscriptionCode = {
+      id: 'promo-local',
+      targetType: 'SUBSCRIPTION',
+      targetId: 'monthly',
+      stripePromotionCodeId: 'promo_stripe',
+      maxUses: 2,
+      _count: { redemptions: 1 },
+    };
+
     beforeEach(() => {
       prismaMock.user.findUnique.mockResolvedValue({
         id: 'user-1',
@@ -136,6 +145,79 @@ describe('POST /api/stripe/checkout (mode Stripe réel)', () => {
           metadata: { userId: 'user-1', planId: 'annual' },
         })
       );
+    });
+
+    it.each([
+      ['monthly', 'price_monthly_123'],
+      ['annual', 'price_annual_456'],
+    ])('préapplique le code sur la formule %s sans cumuler les remises', async (planId, price) => {
+      prismaMock.subscription.findUnique.mockResolvedValue({ status: 'CANCELED' });
+      prismaMock.promotionCode.findUnique.mockResolvedValue({ ...subscriptionCode, targetId: planId });
+      stripeCheckoutCreate.mockResolvedValue({
+        url: 'https://checkout.stripe.com/sub',
+        total_details: { amount_discount: planId === 'monthly' ? 440 : 4000 },
+      });
+
+      const { POST } = await import('@/app/api/stripe/checkout/route');
+      const res = await POST(createRequest({ type: 'subscription', planId, promoCode: ' yoga-20 ' }));
+      expect(res.status).toBe(200);
+      expect(prismaMock.promotionCode.findUnique).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { code: 'YOGA-20' } })
+      );
+      const [checkout] = stripeCheckoutCreate.mock.calls[0];
+      expect(checkout).toMatchObject({
+        mode: 'subscription',
+        customer: 'cus_123',
+        line_items: [{ price, quantity: 1 }],
+        discounts: [{ promotion_code: 'promo_stripe' }],
+        metadata: { userId: 'user-1', planId, promotionCodeId: 'promo-local' },
+      });
+      expect(checkout).not.toHaveProperty('allow_promotion_codes');
+    });
+
+    it.each([
+      ['SUBSCRIPTION', 'monthly', 'annual'],
+      ['SUBSCRIPTION', 'annual', 'monthly'],
+      ['COURSE', 'monthly', 'monthly'],
+      ['FORMATION', 'annual', 'annual'],
+    ])('refuse la remise %s %s pour la formule %s', async (targetType, targetId, planId) => {
+      prismaMock.promotionCode.findUnique.mockResolvedValue({ ...subscriptionCode, targetType, targetId });
+      const { POST } = await import('@/app/api/stripe/checkout/route');
+      const res = await POST(createRequest({
+        type: 'subscription', planId, courseId: targetId, promoCode: 'YOGA-20',
+      }));
+      expect(res.status).toBe(400);
+      expect(stripeCheckoutCreate).not.toHaveBeenCalled();
+    });
+
+    it('ne redirige pas vers Stripe si le code ne réduit pas le prix', async () => {
+      prismaMock.promotionCode.findUnique.mockResolvedValue(subscriptionCode);
+      stripeCheckoutCreate.mockResolvedValue({
+        url: 'https://checkout.stripe.com/plein-tarif',
+        total_details: { amount_discount: 0 },
+      });
+      const { POST } = await import('@/app/api/stripe/checkout/route');
+      const res = await POST(createRequest({ type: 'subscription', planId: 'monthly', promoCode: 'YOGA-20' }));
+      expect(res.status).toBe(400);
+      expect(await res.json()).not.toHaveProperty('url');
+    });
+
+    it('refuse un code d’abonnement épuisé avant la création de la session', async () => {
+      prismaMock.promotionCode.findUnique.mockResolvedValue({ ...subscriptionCode, maxUses: 1 });
+      const { POST } = await import('@/app/api/stripe/checkout/route');
+      const res = await POST(createRequest({ type: 'subscription', planId: 'monthly', promoCode: 'YOGA-20' }));
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toContain('limite d’utilisations');
+      expect(stripeCheckoutCreate).not.toHaveBeenCalled();
+    });
+
+    it.each(['ACTIVE', 'PAST_DUE'])('évite un deuxième abonnement si le statut est %s', async (status) => {
+      prismaMock.subscription.findUnique.mockResolvedValue({ status });
+      prismaMock.promotionCode.findUnique.mockResolvedValue(subscriptionCode);
+      const { POST } = await import('@/app/api/stripe/checkout/route');
+      const res = await POST(createRequest({ type: 'subscription', planId: 'monthly', promoCode: 'YOGA-20' }));
+      expect(res.status).toBe(409);
+      expect(stripeCheckoutCreate).not.toHaveBeenCalled();
     });
 
     it('inclut les URLs de succès et annulation correctes', async () => {

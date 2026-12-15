@@ -159,7 +159,7 @@ export async function POST(req: NextRequest) {
       : promoCode !== undefined;
     const parsedCode = hasPromotionCode ? promotionCodeSchema.safeParse(promoCode) : null;
 
-    if (parsedCode && (!parsedCode.success || (type !== 'course' && type !== 'formation'))) {
+    if (parsedCode && (!parsedCode.success || !['course', 'formation', 'subscription'].includes(type))) {
       return NextResponse.json({ error: 'Code promo invalide.' }, { status: 400 });
     }
 
@@ -205,10 +205,11 @@ export async function POST(req: NextRequest) {
         })
       : null;
 
+    const targetId = type === 'subscription' ? planId : courseId;
     if (parsedCode && (
       !promotion ||
-      promotion.targetType !== (type === 'course' ? 'COURSE' : 'FORMATION') ||
-      promotion.targetId !== courseId
+      promotion.targetType !== type.toUpperCase() ||
+      promotion.targetId !== targetId
     )) {
       return NextResponse.json(
         { error: 'Ce code promo ne s’applique pas à cet achat.' },
@@ -221,6 +222,20 @@ export async function POST(req: NextRequest) {
         { error: 'Ce code promo a atteint sa limite d’utilisations.' },
         { status: 400 }
       );
+    }
+
+    // Un nouvel abonnement ne doit pas se superposer à une échéance en cours.
+    if (type === 'subscription') {
+      const current = await prisma.subscription.findUnique({
+        where: { userId: user.id },
+        select: { status: true },
+      });
+      if (current?.status === 'ACTIVE' || current?.status === 'PAST_DUE') {
+        return NextResponse.json(
+          { error: 'Vous avez déjà un abonnement en cours. Gérez-le depuis votre espace membre.' },
+          { status: 409 }
+        );
+      }
     }
 
     // Créer ou récupérer le client Stripe
@@ -268,13 +283,24 @@ export async function POST(req: NextRequest) {
         metadata: {
           userId: user.id,
           planId: plan.id,
+          ...(promotion ? { promotionCodeId: promotion.id } : {}),
         },
         success_url: `${baseUrl}/mon-espace?success=true&type=subscription`,
         cancel_url: `${baseUrl}/tarifs?canceled=true`,
-        allow_promotion_codes: true,
+        ...(promotion
+          ? { discounts: [{ promotion_code: promotion.stripePromotionCodeId }] }
+          : { allow_promotion_codes: true }),
         billing_address_collection: 'auto',
         locale: 'fr',
       });
+
+      // Si le produit Stripe de la formule a changé, ne pas proposer le plein tarif.
+      if (promotion && !checkoutSession.total_details?.amount_discount) {
+        return NextResponse.json(
+          { error: 'Stripe n’a pas appliqué la remise à cet abonnement. Vérifiez le code ou contactez le studio.' },
+          { status: 400 }
+        );
+      }
 
       return NextResponse.json({ url: checkoutSession.url });
     }

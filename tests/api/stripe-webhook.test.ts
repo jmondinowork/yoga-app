@@ -17,6 +17,7 @@ vi.mock('next/headers', () => ({
 // Stripe mock
 const stripeWebhooksConstructEvent = vi.fn();
 const stripeSubscriptionsRetrieve = vi.fn();
+const stripeCheckoutRetrieve = vi.fn();
 
 vi.mock('@/lib/stripe', () => ({
   SIMULATE_PAYMENTS: false,
@@ -24,6 +25,7 @@ vi.mock('@/lib/stripe', () => ({
     webhooks: {
       constructEvent: (...args: unknown[]) => stripeWebhooksConstructEvent(...args),
     },
+    checkout: { sessions: { retrieve: (...args: unknown[]) => stripeCheckoutRetrieve(...args) } },
     subscriptions: {
       retrieve: (...args: unknown[]) => stripeSubscriptionsRetrieve(...args),
     },
@@ -47,6 +49,7 @@ describe('POST /api/stripe/webhook', () => {
     prismaMock.$transaction.mockClear();
     stripeWebhooksConstructEvent.mockReset();
     stripeSubscriptionsRetrieve.mockReset();
+    stripeCheckoutRetrieve.mockReset();
   });
 
   it('retourne 400 si la signature est invalide', async () => {
@@ -262,48 +265,183 @@ describe('POST /api/stripe/webhook', () => {
       });
     });
 
-    it('crée un abonnement via checkout.session.completed', async () => {
-      stripeWebhooksConstructEvent.mockReturnValue({
-        id: 'evt_sub_1',
-        type: 'checkout.session.completed',
-        data: {
-          object: {
-            metadata: { userId: 'user-1', planId: 'monthly' },
-            mode: 'subscription',
-            subscription: 'sub_stripe_123',
+    describe('abonnement', () => {
+      const completedAt = 1797200000;
+      const session = {
+        id: 'cs_sub_1',
+        metadata: { userId: 'user-1', planId: 'monthly' },
+        mode: 'subscription',
+        subscription: 'sub_stripe_123',
+        amount_total: 2200,
+        payment_status: 'paid',
+      };
+
+      function mockSubscription(overrides = {}) {
+        stripeWebhooksConstructEvent.mockReturnValue({
+          id: 'evt_sub_1',
+          created: completedAt,
+          type: 'checkout.session.completed',
+          data: { object: { ...session, ...overrides } },
+        });
+      }
+
+      beforeEach(() => {
+        mockSubscription();
+        stripeSubscriptionsRetrieve.mockResolvedValue({
+          items: {
+            data: [{
+              current_period_start: completedAt,
+              current_period_end: completedAt + 30 * 86400,
+            }],
           },
-        },
+          cancel_at_period_end: false,
+          status: 'active',
+        });
       });
-      prismaMock.stripeEvent.findUnique.mockResolvedValue(null);
-      prismaMock.stripeEvent.create.mockResolvedValue({});
 
-      const now = Math.floor(Date.now() / 1000);
-      stripeSubscriptionsRetrieve.mockResolvedValue({
-        items: {
-          data: [{
-            current_period_start: now,
-            current_period_end: now + 30 * 86400,
-          }],
-        },
-        cancel_at_period_end: false,
-        status: 'active',
+      it('crée un abonnement sans code sans appel supplémentaire à Checkout', async () => {
+        const { POST } = await import('@/app/api/stripe/webhook/route');
+        const res = await POST(createWebhookRequest('{}'));
+
+        expect(res.status).toBe(200);
+        expect(prismaMock.subscription.upsert).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: expect.objectContaining({ userId: 'user-1' }),
+            create: expect.objectContaining({
+              userId: 'user-1', stripeSubscriptionId: 'sub_stripe_123', plan: 'MONTHLY', status: 'ACTIVE',
+            }),
+          })
+        );
+        expect(stripeCheckoutRetrieve).not.toHaveBeenCalled();
+        expect(prismaMock.promotionRedemption.create).not.toHaveBeenCalled();
       });
-      prismaMock.subscription.upsert.mockResolvedValue({});
 
-      const { POST } = await import('@/app/api/stripe/webhook/route');
-      const res = await POST(createWebhookRequest('{}'));
+      it('enregistre la première année à 100 % et remplace uniquement un abonnement terminé du même compte', async () => {
+        mockSubscription({
+          metadata: { ...session.metadata, planId: 'annual', promotionCodeId: 'promo-1' },
+          amount_total: 0,
+          payment_status: 'no_payment_required',
+          subscription: { id: 'sub_stripe_123' },
+        });
+        prismaMock.promotionCode.findUnique.mockResolvedValue({ id: 'promo-1' });
 
-      expect(res.status).toBe(200);
-      expect(prismaMock.subscription.upsert).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: { stripeSubscriptionId: 'sub_stripe_123' },
-          create: expect.objectContaining({
+        const { POST } = await import('@/app/api/stripe/webhook/route');
+        expect((await POST(createWebhookRequest('{}'))).status).toBe(200);
+        expect(prismaMock.promotionCode.findUnique).toHaveBeenCalledWith({
+          where: { id: 'promo-1', targetType: 'SUBSCRIPTION', targetId: 'annual' },
+          select: { id: true },
+        });
+        expect(prismaMock.subscription.upsert).toHaveBeenCalledWith(expect.objectContaining({
+          where: {
             userId: 'user-1',
-            plan: 'MONTHLY',
-            status: 'ACTIVE',
+            OR: [{ stripeSubscriptionId: 'sub_stripe_123' }, { status: { in: ['CANCELED', 'EXPIRED'] } }],
+          },
+          update: expect.objectContaining({
+            stripeSubscriptionId: 'sub_stripe_123', plan: 'ANNUAL', status: 'ACTIVE', cancelAtPeriodEnd: false,
           }),
-        })
+        }));
+        expect(prismaMock.$transaction).toHaveBeenCalledOnce();
+        expect(prismaMock.promotionRedemption.create).toHaveBeenCalledWith({
+          data: {
+            promotionCodeId: 'promo-1', stripeCheckoutSessionId: session.id,
+            userId: 'user-1', usedAt: new Date(completedAt * 1000),
+          },
+        });
+      });
+
+      it.each(['promo_stripe', { id: 'promo_stripe' }])(
+        'rattache le code saisi directement dans Stripe au bon forfait (%j)',
+        async (promotion_code) => {
+          mockSubscription({
+            amount_total: 1980,
+            discounts: [{ promotion_code }],
+            total_details: { amount_discount: 220 },
+          });
+          prismaMock.promotionCode.findUnique.mockResolvedValue({ id: 'promo-1' });
+          const { POST } = await import('@/app/api/stripe/webhook/route');
+          expect((await POST(createWebhookRequest('{}'))).status).toBe(200);
+          expect(prismaMock.promotionCode.findUnique).toHaveBeenCalledWith({
+            where: { stripePromotionCodeId: 'promo_stripe', targetType: 'SUBSCRIPTION', targetId: 'monthly' },
+            select: { id: true },
+          });
+          expect(stripeCheckoutRetrieve).not.toHaveBeenCalled();
+          expect(prismaMock.promotionRedemption.create).toHaveBeenCalledOnce();
+        }
       );
+
+      it('retrouve le code dans le détail d’une remise absente du webhook', async () => {
+        mockSubscription({ total_details: { amount_discount: 220 } });
+        stripeCheckoutRetrieve.mockResolvedValue({
+          total_details: { breakdown: { discounts: [{ discount: { promotion_code: 'promo_stripe' } }] } },
+        });
+        prismaMock.promotionCode.findUnique.mockResolvedValue({ id: 'promo-1' });
+        const { POST } = await import('@/app/api/stripe/webhook/route');
+        expect((await POST(createWebhookRequest('{}'))).status).toBe(200);
+        expect(stripeCheckoutRetrieve).toHaveBeenCalledWith(session.id, { expand: ['total_details.breakdown'] });
+        expect(prismaMock.promotionRedemption.create).toHaveBeenCalledOnce();
+      });
+
+      it('ignore une remise externe sans bloquer l’abonnement', async () => {
+        mockSubscription({ discounts: [{ promotion_code: 'promo_external' }] });
+        prismaMock.promotionCode.findUnique.mockResolvedValue(null);
+        const { POST } = await import('@/app/api/stripe/webhook/route');
+        expect((await POST(createWebhookRequest('{}'))).status).toBe(200);
+        expect(prismaMock.subscription.upsert).toHaveBeenCalledOnce();
+        expect(prismaMock.promotionRedemption.create).not.toHaveBeenCalled();
+      });
+
+      it('ne consomme aucun code et ne donne aucun accès pour une commande impayée', async () => {
+        mockSubscription({ payment_status: 'unpaid' });
+        const { POST } = await import('@/app/api/stripe/webhook/route');
+        expect((await POST(createWebhookRequest('{}'))).status).toBe(200);
+        expect(prismaMock.$transaction).not.toHaveBeenCalled();
+      });
+
+      it('refuse une exemption de paiement si le montant reste positif', async () => {
+        mockSubscription({ payment_status: 'no_payment_required' });
+        const { POST } = await import('@/app/api/stripe/webhook/route');
+        expect((await POST(createWebhookRequest('{}'))).status).toBe(500);
+        expect(prismaMock.$transaction).not.toHaveBeenCalled();
+      });
+
+      it('laisse Stripe réessayer si l’abonnement est encore incomplet', async () => {
+        stripeSubscriptionsRetrieve.mockResolvedValueOnce({ status: 'incomplete', items: { data: [] } });
+        const { POST } = await import('@/app/api/stripe/webhook/route');
+        expect((await POST(createWebhookRequest('{}'))).status).toBe(500);
+        expect(prismaMock.$transaction).not.toHaveBeenCalled();
+      });
+
+      it('ne réactive pas un abonnement résilié si le webhook arrive en retard', async () => {
+        stripeSubscriptionsRetrieve.mockResolvedValueOnce({ status: 'canceled', items: { data: [] } });
+        const { POST } = await import('@/app/api/stripe/webhook/route');
+        expect((await POST(createWebhookRequest('{}'))).status).toBe(200);
+        expect(prismaMock.subscription.upsert).not.toHaveBeenCalled();
+      });
+
+      it('ne décompte pas de code au renouvellement', async () => {
+        stripeWebhooksConstructEvent.mockReturnValue({
+          id: 'evt_sub_renewal',
+          type: 'invoice.paid',
+          data: { object: { parent: { subscription_details: { subscription: session.subscription } } } },
+        });
+        const { POST } = await import('@/app/api/stripe/webhook/route');
+        expect((await POST(createWebhookRequest('{}'))).status).toBe(200);
+        expect(prismaMock.subscription.updateMany).toHaveBeenCalledOnce();
+        expect(prismaMock.promotionRedemption.create).not.toHaveBeenCalled();
+      });
+
+      it('distingue une session déjà enregistrée d’un conflit sur le compte', async () => {
+        mockSubscription({ discounts: [{ promotion_code: 'promo_stripe' }] });
+        prismaMock.promotionCode.findUnique.mockResolvedValue({ id: 'promo-1' });
+        const duplicate = Object.assign(new Error('Unique constraint'), { code: 'P2002' });
+        prismaMock.subscription.upsert.mockRejectedValueOnce(duplicate);
+        const { POST } = await import('@/app/api/stripe/webhook/route');
+        expect((await POST(createWebhookRequest('{}'))).status).toBe(500);
+        expect(prismaMock.promotionRedemption.create).not.toHaveBeenCalled();
+        prismaMock.promotionRedemption.create.mockRejectedValueOnce(duplicate);
+        prismaMock.promotionRedemption.findUnique.mockResolvedValue({ stripeCheckoutSessionId: session.id });
+        expect((await POST(createWebhookRequest('{}'))).status).toBe(200);
+      });
     });
   });
 

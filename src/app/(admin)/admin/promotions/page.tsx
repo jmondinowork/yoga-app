@@ -7,7 +7,7 @@ import Badge from "@/components/ui/Badge";
 import Button from "@/components/ui/Button";
 import Input from "@/components/ui/Input";
 
-type TargetType = "COURSE" | "FORMATION";
+type TargetType = "SUBSCRIPTION" | "COURSE" | "FORMATION";
 
 interface Target {
   id: string;
@@ -35,7 +35,7 @@ interface PromotionsData {
 }
 
 const apiUrl = "/api/admin/promotions";
-const targetLabels: Record<TargetType, string> = {
+const targetLabels = {
   COURSE: "Cours",
   FORMATION: "Formation",
 };
@@ -165,18 +165,24 @@ export default function AdminPromotionsPage() {
             />
             <div className="space-y-1.5">
               <label htmlFor="promo-target" className="block text-sm font-medium text-heading">
-                Cours ou formation
+                Abonnement, cours ou formation
               </label>
               <select
                 id="promo-target"
                 name="target"
                 defaultValue=""
+                aria-describedby="promo-target-hint"
                 required
                 disabled={saving || targets.length === 0}
                 className="w-full rounded-xl border border-border bg-card px-4 py-2.5 text-text focus:border-button focus:outline-none focus:ring-2 focus:ring-button/30"
               >
-                <option value="" disabled>Choisir un contenu</option>
-                <optgroup label="Cours">
+                <option value="" disabled>Choisir une offre</option>
+                <optgroup label="Abonnements">
+                  {targets.filter((target) => target.type === "SUBSCRIPTION").map((target) => (
+                    <option key={targetValue(target)} value={targetValue(target)}>{target.title}</option>
+                  ))}
+                </optgroup>
+                <optgroup label="Cours à l’unité">
                   {targets.filter((target) => target.type === "COURSE").map((target) => (
                     <option key={targetValue(target)} value={targetValue(target)}>{target.title}</option>
                   ))}
@@ -212,10 +218,13 @@ export default function AdminPromotionsPage() {
             />
           </div>
           <p id="promo-code-hint" className="text-sm text-muted">
-            Laissez le code vide pour le générer automatiquement. Une remise de 100 % offre l’accès au contenu.
+            Laissez le code vide pour le générer automatiquement.
+          </p>
+          <p id="promo-target-hint" className="text-sm text-muted">
+            Les deux abonnements donnent accès à tous les cours inclus. La remise s’applique au premier mois ou à la première année. Le renouvellement est automatique au tarif habituel. Même avec 100 % de remise, une carte est requise.
           </p>
           {data && targets.length === 0 && (
-            <p className="text-sm text-muted">Publiez un cours ou une formation avec un prix pour créer un code.</p>
+            <p className="text-sm text-muted">Aucune offre disponible pour créer un code.</p>
           )}
           <Button type="submit" loading={saving} disabled={targets.length === 0}>
             <Plus aria-hidden="true" className="h-4 w-4" />
@@ -244,7 +253,8 @@ export default function AdminPromotionsPage() {
                 <div className="min-w-0 space-y-1">
                   <h3 className="break-all font-mono font-semibold text-heading">{promotion.code}</h3>
                   <p className="text-sm text-muted">
-                    {targetLabels[promotion.targetType]} · {promotion.targetTitle} · −{promotion.percentOff} %
+                    {promotion.targetType !== "SUBSCRIPTION" && `${targetLabels[promotion.targetType]} · `}
+                    {promotion.targetTitle} · −{promotion.percentOff} %
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">

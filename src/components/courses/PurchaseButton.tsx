@@ -30,7 +30,8 @@ export default function PurchaseButton({
   const promoInputId = useId();
   const promoDetails = useRef<HTMLDetailsElement>(null);
   const promoInput = useRef<HTMLInputElement>(null);
-  const promoStorageKey = type !== "subscription" && itemId ? `purchase-promo:${type}:${itemId}` : null;
+  const promoTargetId = type === "subscription" ? planId : itemId;
+  const promoStorageKey = promoTargetId ? `purchase-promo:${type}:${promoTargetId}` : null;
 
   useEffect(() => {
     if (!promoStorageKey || !promoDetails.current || !promoInput.current) return;
@@ -112,7 +113,9 @@ export default function PurchaseButton({
               disabled={loading}
             />
             <p id={`${promoInputId}-description`} className="mt-1 text-sm text-muted">
-              La remise s’affiche avant de confirmer le paiement.
+              {type === "subscription"
+                ? `Remise sur ${planId === "annual" ? "la première année" : "le premier mois"}. Renouvellement automatique au tarif habituel. Carte requise même à 0 €.`
+                : "La remise s’affiche avant de confirmer le paiement."}
             </p>
           </div>
         </details>

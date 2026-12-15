@@ -84,6 +84,105 @@ async function getSubscriptionPeriod(subscriptionId: string) {
   };
 }
 
+function checkoutPromotionId(session: Stripe.Checkout.Session) {
+  const directlyApplied = session.discounts?.find((discount) => discount.promotion_code);
+  const breakdown = session.total_details?.breakdown?.discounts;
+  const promotion = directlyApplied?.promotion_code
+    ?? breakdown?.find(({ discount }) => discount.promotion_code)?.discount.promotion_code;
+  return typeof promotion === 'string' ? promotion : promotion?.id;
+}
+
+async function subscriptionPromotion(session: Stripe.Checkout.Session, planId: string) {
+  if (session.total_details?.amount_discount === 0) return null;
+
+  // Un code saisi dans Checkout n’est pas présent dans les métadonnées du studio.
+  const id = session.metadata?.promotionCodeId;
+  let stripePromotionCodeId = checkoutPromotionId(session);
+  if (!id && !stripePromotionCodeId && session.total_details?.amount_discount) {
+    const expanded = await stripe.checkout.sessions.retrieve(session.id, {
+      expand: ['total_details.breakdown'],
+    });
+    stripePromotionCodeId = checkoutPromotionId(expanded);
+  }
+  const key = stripePromotionCodeId ? { stripePromotionCodeId } : id ? { id } : null;
+  if (!key) return null;
+  return prisma.promotionCode.findUnique({
+    where: { ...key, targetType: 'SUBSCRIPTION', targetId: planId },
+    select: { id: true },
+  });
+}
+
+async function fulfillSubscription(event: Stripe.Event, session: Stripe.Checkout.Session) {
+  const { userId, planId } = session.metadata ?? {};
+  if (!userId || (planId !== 'monthly' && planId !== 'annual')) return;
+  if (session.payment_status === 'unpaid') return;
+
+  const stripeSubscriptionId = typeof session.subscription === 'string'
+    ? session.subscription
+    : session.subscription?.id;
+  if (
+    !stripeSubscriptionId || !session.id ||
+    session.amount_total == null || !Number.isSafeInteger(session.amount_total) || session.amount_total < 0 ||
+    (session.payment_status !== 'paid' && session.payment_status !== 'no_payment_required') ||
+    (session.payment_status === 'no_payment_required' && session.amount_total !== 0)
+  ) {
+    throw new Error('Données d’abonnement Stripe incomplètes.');
+  }
+
+  const [period, promotion] = await Promise.all([
+    getSubscriptionPeriod(stripeSubscriptionId),
+    subscriptionPromotion(session, planId),
+  ]);
+  if (period.status === 'incomplete') {
+    // Stripe pourra renvoyer le webhook une fois l’abonnement activé.
+    throw new Error('Abonnement Stripe en attente d’activation.');
+  }
+  const subscription = {
+    plan: planId === 'annual' ? 'ANNUAL' : 'MONTHLY',
+    status: 'ACTIVE',
+    stripeSubscriptionId,
+    currentPeriodStart: period.start,
+    currentPeriodEnd: period.end,
+    cancelAtPeriodEnd: period.cancelAtPeriodEnd,
+  } as const;
+
+  try {
+    await prisma.$transaction(async (tx) => {
+      await tx.stripeEvent.create({ data: { id: event.id } });
+      // Un événement retardé ne doit pas réactiver un abonnement déjà résilié.
+      if (period.status === 'active' || period.status === 'trialing') {
+        await tx.subscription.upsert({
+          where: {
+            userId,
+            OR: [{ stripeSubscriptionId }, { status: { in: ['CANCELED', 'EXPIRED'] } }],
+          },
+          create: { userId, ...subscription },
+          update: subscription,
+        });
+      }
+      if (promotion) {
+        await tx.promotionRedemption.create({
+          data: {
+            promotionCodeId: promotion.id,
+            stripeCheckoutSessionId: session.id,
+            userId,
+            usedAt: new Date(event.created * 1000),
+          },
+        });
+      }
+    });
+  } catch (error) {
+    if (!isUniqueConflict(error)) throw error;
+    // Une collision sur l’abonnement lui-même doit rester visible et réessayable.
+    const processed = await prisma.stripeEvent.findUnique({ where: { id: event.id } });
+    if (processed) return;
+    if (promotion && await prisma.promotionRedemption.findUnique({
+      where: { stripeCheckoutSessionId: session.id },
+    })) return;
+    throw error;
+  }
+}
+
 export async function POST(req: NextRequest) {
   if (SIMULATE_PAYMENTS) {
     return NextResponse.json({ error: 'Webhooks désactivés en mode simulation.' }, { status: 400 });
@@ -121,6 +220,10 @@ export async function POST(req: NextRequest) {
       const session = event.data.object;
       const type = session.metadata?.type;
 
+      if (session.mode === 'subscription') {
+        await fulfillSubscription(event, session);
+        return NextResponse.json({ received: true });
+      }
       if (session.mode === 'payment' && (type === 'course' || type === 'formation')) {
         await fulfillPurchase(event, session, type);
         return NextResponse.json({ received: true });
@@ -135,39 +238,6 @@ export async function POST(req: NextRequest) {
     }
 
     switch (event.type) {
-      // ─── Nouvel abonnement ───
-      case 'checkout.session.completed': {
-        const session = event.data.object as Stripe.Checkout.Session;
-        const { userId, planId } = session.metadata || {};
-
-        if (!userId) break;
-
-        if (session.mode === 'subscription' && planId) {
-          const subscriptionId = session.subscription as string;
-          const period = await getSubscriptionPeriod(subscriptionId);
-
-          await prisma.subscription.upsert({
-            where: { stripeSubscriptionId: subscriptionId },
-            create: {
-              userId,
-              plan: planId === 'annual' ? 'ANNUAL' : 'MONTHLY',
-              status: 'ACTIVE',
-              stripeSubscriptionId: subscriptionId,
-              currentPeriodStart: period.start,
-              currentPeriodEnd: period.end,
-            },
-            update: {
-              status: 'ACTIVE',
-              plan: planId === 'annual' ? 'ANNUAL' : 'MONTHLY',
-              currentPeriodStart: period.start,
-              currentPeriodEnd: period.end,
-            },
-          });
-        }
-
-        break;
-      }
-
       // ─── Facture payée (renouvellement) ───
       case 'invoice.paid': {
         const invoice = event.data.object as Stripe.Invoice;

@@ -20,7 +20,11 @@ export default function ConnexionPage() {
     setError("");
     try {
       const callbackUrl = new URLSearchParams(window.location.search).get("callbackUrl");
-      const redirectTo = callbackUrl && (callbackUrl.startsWith("/cours/") || callbackUrl.startsWith("/formations/"))
+      const redirectTo = callbackUrl && (
+        callbackUrl === "/tarifs" ||
+        callbackUrl.startsWith("/cours/") ||
+        callbackUrl.startsWith("/formations/")
+      )
         ? callbackUrl
         : "/mon-espace";
       const result = await signIn("credentials", {

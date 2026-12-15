@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   listCourses: vi.fn(),
   findFormation: vi.fn(),
   listFormations: vi.fn(),
+  getPlans: vi.fn(),
+  retrievePrice: vi.fn(),
   listStripePromotions: vi.fn(),
   createStripePromotion: vi.fn(),
   retrieveStripeProduct: vi.fn(),
@@ -31,7 +33,9 @@ vi.mock("@/lib/prisma", () => ({
 }));
 
 vi.mock("@/lib/stripe", () => ({
+  getPlans: mocks.getPlans,
   stripe: {
+    prices: { retrieve: mocks.retrievePrice },
     promotionCodes: { list: mocks.listStripePromotions, create: mocks.createStripePromotion },
     products: { retrieve: mocks.retrieveStripeProduct, create: mocks.createStripeProduct },
     coupons: { create: mocks.createStripeCoupon },
@@ -41,6 +45,17 @@ vi.mock("@/lib/stripe", () => ({
 import { GET, POST } from "@/app/api/admin/promotions/route";
 
 const formation = { id: "formation-123", title: "Formation Vinyasa" };
+const monthly = { id: "monthly", price: 22, priceId: "price_month" };
+const annual = { id: "annual", price: 200, priceId: "price_year" };
+
+function priceFor(interval: string, productId: string) {
+  return {
+    active: true,
+    recurring: { interval, interval_count: 1 },
+    product: { active: true, id: productId },
+  };
+}
+
 const config = {
   code: "  printemps-100 ",
   percentOff: 100,
@@ -62,6 +77,10 @@ describe("Codes promo dans l’administration", () => {
     mocks.auth.mockResolvedValue({ user: { id: "admin", role: "ADMIN" } });
     mocks.findPromotion.mockResolvedValue(null);
     mocks.findFormation.mockResolvedValue(formation);
+    mocks.getPlans.mockResolvedValue([annual, monthly]);
+    mocks.retrievePrice.mockImplementation(async (id: string) =>
+      id === monthly.priceId ? priceFor("month", "prod_month") : priceFor("year", "prod_year")
+    );
     mocks.listStripePromotions.mockResolvedValue({ data: [] });
     mocks.retrieveStripeProduct.mockResolvedValue({ id: "prod_prana_formation_formation-123" });
     mocks.createStripeProduct.mockResolvedValue({ id: "prod_prana_formation_formation-123" });
@@ -90,11 +109,50 @@ describe("Codes promo dans l’administration", () => {
     expect(response.headers.get("Cache-Control")).toBe("private, no-store");
     await expect(response.json()).resolves.toEqual({
       promotions: [promotion],
-      targets: [{ ...formation, type: "FORMATION" }],
+      targets: [
+        { type: "SUBSCRIPTION", id: "monthly", title: "Abonnement mensuel" },
+        { type: "SUBSCRIPTION", id: "annual", title: "Abonnement annuel" },
+        { ...formation, type: "FORMATION" },
+      ],
     });
     expect(mocks.listCourses).toHaveBeenCalledWith(expect.objectContaining({
       where: { isPublished: true, availableForRental: true, price: { gt: 0 } },
     }));
+  });
+
+  it.each([
+    ["monthly", "prod_month", "Abonnement mensuel", 100],
+    ["annual", "prod_year", "Abonnement annuel", 20],
+  ] as const)("cible uniquement la première facture de la formule %s", async (targetId, product, title, percentOff) => {
+    const response = await POST(request({ ...config, targetType: "SUBSCRIPTION", targetId, percentOff }));
+
+    expect(response.status).toBe(201);
+    expect(mocks.createStripeProduct).not.toHaveBeenCalled();
+    expect(mocks.createStripeCoupon).toHaveBeenCalledWith(expect.objectContaining({
+      applies_to: { products: [product] },
+      duration: "once",
+      percent_off: percentOff,
+      max_redemptions: 1,
+    }), expect.anything());
+    expect(mocks.createPromotion).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ targetId, targetType: "SUBSCRIPTION", targetTitle: title, stripeProductId: product }),
+    }));
+  });
+
+  it("refuse un produit partagé entre les deux abonnements", async () => {
+    mocks.retrievePrice.mockResolvedValueOnce(priceFor("month", "prod_year"));
+    const response = await POST(request({ ...config, targetType: "SUBSCRIPTION", targetId: "monthly" }));
+    expect(response.status).toBe(400);
+    expect(mocks.createStripeCoupon).not.toHaveBeenCalled();
+  });
+
+  it("refuse une formule inconnue ou une mauvaise fréquence de facturation", async () => {
+    const subscription = { ...config, targetType: "SUBSCRIPTION" };
+    expect((await POST(request({ ...subscription, targetId: "weekly" }))).status).toBe(400);
+    expect(mocks.retrievePrice).not.toHaveBeenCalled();
+    mocks.retrievePrice.mockResolvedValueOnce(priceFor("year", "prod_month"));
+    expect((await POST(request({ ...subscription, targetId: "monthly" }))).status).toBe(400);
+    expect(mocks.createStripeCoupon).not.toHaveBeenCalled();
   });
 
   it("crée un code à 100 % limité à un produit et une utilisation", async () => {

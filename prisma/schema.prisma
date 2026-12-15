@@ -208,6 +208,7 @@ model Purchase {
 enum PromotionTargetType {
   COURSE
   FORMATION
+  SUBSCRIPTION
 }
 
 model PromotionCode {

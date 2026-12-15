@@ -1,0 +1,1 @@
+ALTER TYPE "PromotionTargetType" ADD VALUE 'SUBSCRIPTION';
